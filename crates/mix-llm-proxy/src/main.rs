@@ -29,7 +29,11 @@ enum Command {
     /// Print the config path this build uses.
     ConfigPath,
     /// Probe one provider and print what it serves.
-    Probe { provider: String },
+    Probe {
+        provider: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
 }
 
 fn config_path(explicit: Option<PathBuf>) -> PathBuf {
@@ -52,7 +56,7 @@ fn main() -> anyhow::Result<()> {
             println!("{}", mix_core::config::Config::default_path().display());
             Ok(())
         }
-        Command::Probe { provider } => probe(config_path(None), provider),
+        Command::Probe { provider, config } => probe(config_path(config), provider),
     }
 }
 

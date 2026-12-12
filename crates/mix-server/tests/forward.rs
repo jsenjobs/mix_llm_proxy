@@ -400,6 +400,23 @@ async fn first_byte_timeout_fails_over() {
 }
 
 #[tokio::test]
+async fn non_json_error_body_is_wrapped_and_truncated() {
+    let p1 = start(vec![Reply::Raw { status: 500, body: "<html>bad gateway</html>" }]).await;
+    let p2 = start(vec![Reply::Raw { status: 500, body: "<html>still bad</html>" }]).await;
+    let harness = harness(config_for(&[("p1", &p1.url), ("p2", &p2.url)], |_| {})).await;
+    let (status, body, _) = harness
+        .post("/v1/messages", json!({"model": "m", "messages": []}))
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["type"], "error");
+    let message = parsed["error"]["message"].as_str().unwrap();
+    // The raw upstream body survives inside the message, not as a bare HTML reply.
+    assert!(message.contains("bad gateway"), "{message}");
+    assert!(message.len() < 4096);
+}
+
+#[tokio::test]
 async fn script_triggered_failover_on_body_text() {
     let p1 = start(vec![Reply::Json {
         status: 200,
