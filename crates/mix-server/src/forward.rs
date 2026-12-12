@@ -1,0 +1,856 @@
+//! The failover executor: one request, an ordered chain, a commit point for streams.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::http::{HeaderMap, StatusCode};
+use bytes::Bytes;
+use mix_core::circuit::Circuits;
+use mix_core::config::{Config, Provider};
+use mix_core::logstore::{AttemptRecord, LogWriter, RequestRecord};
+use mix_core::probe::provider_base;
+use mix_core::protocol::Protocol;
+use mix_core::route::{self, ResolvedTarget};
+use mix_core::script::{ScriptInput, Scripts};
+use mix_core::sse::{self, SseClass, SseEvent, SseSplitter, Usage};
+use serde_json::Value;
+
+use crate::AppState;
+
+/// One upstream attempt, for the log.
+#[derive(Clone, Debug)]
+pub struct AttemptLog {
+    pub attempt: u32,
+    pub provider: String,
+    pub model: String,
+    pub status_code: Option<i32>,
+    pub outcome: &'static str,
+    pub error_message: Option<String>,
+    pub first_token_ms: Option<i64>,
+    pub duration_ms: i64,
+}
+
+pub enum FinalBody {
+    Buffered(Bytes),
+    /// A committed stream of client bytes.
+    Stream(tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>),
+}
+
+pub struct FinalResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: FinalBody,
+    pub attempts: Vec<AttemptLog>,
+}
+
+pub struct FinalError {
+    pub status: StatusCode,
+    pub message: String,
+    pub attempts: Vec<AttemptLog>,
+}
+
+/// Per-request identity and logging context.
+#[derive(Clone)]
+pub struct RequestContext {
+    pub request_id: String,
+    pub protocol: Protocol,
+    pub external_model: String,
+    pub stream: bool,
+    pub started_at_ms: i64,
+    pub client: Option<String>,
+    pub session_id: Option<String>,
+}
+
+impl RequestContext {
+    pub fn new(protocol: Protocol, external_model: String, stream: bool, inbound: &HeaderMap) -> Self {
+        Self {
+            request_id: new_request_id(),
+            protocol,
+            external_model,
+            stream,
+            started_at_ms: now_ms(),
+            client: client_from_ua(inbound),
+            session_id: inbound
+                .get("x-opencode-session")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+        }
+    }
+}
+
+static REQUEST_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+fn new_request_id() -> String {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let counter = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{millis:x}-{counter:x}")
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn client_from_ua(headers: &HeaderMap) -> Option<String> {
+    let ua = headers.get("user-agent")?.to_str().ok()?.to_ascii_lowercase();
+    if ua.contains("codex") {
+        Some("codex".into())
+    } else if ua.contains("dsh") {
+        Some("dsh".into())
+    } else if ua.contains("claude") {
+        Some("claude".into())
+    } else {
+        None
+    }
+}
+
+/// Why one attempt did not produce a usable response.
+enum AttemptFailure {
+    /// Try the next target.
+    Transfer {
+        status: Option<i32>,
+        outcome: &'static str,
+        error: Option<String>,
+    },
+    /// Return this response to the client as-is.
+    Passthrough(UpstreamResponse),
+    /// Return this error to the client without trying further.
+    Stop {
+        status: StatusCode,
+        message: String,
+        outcome: &'static str,
+    },
+}
+
+struct UpstreamResponse {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+/// The first content event was reached; the rest of the stream is committed.
+struct StreamCommit {
+    status: StatusCode,
+    headers: HeaderMap,
+    /// Events read before the commit point, still to be delivered.
+    buffered: Vec<SseEvent>,
+    upstream: reqwest::Response,
+    first_token_ms: Option<i64>,
+}
+
+enum AttemptOutcome {
+    Buffered {
+        response: UpstreamResponse,
+        usage: Option<Usage>,
+    },
+    Committed(Box<StreamCommit>),
+}
+
+/// Run one client request through its chain.
+pub async fn execute(
+    state: &AppState,
+    ctx: &mut RequestContext,
+    headers: &HeaderMap,
+    payload: &Value,
+) -> Result<FinalResponse, FinalError> {
+    let config = state.config.load_full();
+    let protocol = ctx.protocol;
+    let Some(chain) = route::resolve(&config, protocol, &ctx.external_model) else {
+        let available: Vec<String> = route::exposed_models_for(&config, protocol)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        return Err(FinalError {
+            status: StatusCode::BAD_REQUEST,
+            message: route::model_not_exposed_message(protocol, &available),
+            attempts: Vec::new(),
+        });
+    };
+    ctx.external_model = route::normalize_model_id(&ctx.external_model).to_string();
+
+    let writer = state.logs.writer();
+    let mut attempts: Vec<AttemptLog> = Vec::new();
+    let limit = if config.failover.max_attempts == 0 {
+        chain.len()
+    } else {
+        config.failover.max_attempts.min(chain.len())
+    };
+    let scripts = state.scripts.load_full();
+
+    let mut all_open = true;
+    let mut last_errors: Vec<String> = Vec::new();
+    for (index, target) in chain.iter().take(limit).enumerate() {
+        let attempt_number = index as u32 + 1;
+        let started = Instant::now();
+        {
+            let mut circuits = state.circuits.lock().unwrap();
+            if circuits.is_open(&target.provider, Instant::now()) {
+                let error = circuits.last_error(&target.provider);
+                attempts.push(AttemptLog {
+                    attempt: attempt_number,
+                    provider: target.provider.clone(),
+                    model: target.model.clone(),
+                    status_code: None,
+                    outcome: "circuit_open",
+                    error_message: error.clone(),
+                    first_token_ms: None,
+                    duration_ms: 0,
+                });
+                last_errors.push(format!(
+                    "{}: {}",
+                    target.provider,
+                    error.unwrap_or_else(|| "circuit open".into())
+                ));
+                continue;
+            }
+        }
+        all_open = false;
+        let Some(provider) = config.providers.get(&target.provider) else {
+            continue;
+        };
+        let outcome = attempt_target(
+            state, &config, &scripts, provider, protocol, target, headers, payload, ctx,
+        )
+        .await;
+        let duration = started.elapsed().as_millis() as i64;
+        match outcome {
+            Ok(AttemptOutcome::Buffered { response, usage }) => {
+                state
+                    .circuits
+                    .lock()
+                    .unwrap()
+                    .record_success(&target.provider, Instant::now());
+                attempts.push(AttemptLog {
+                    attempt: attempt_number,
+                    provider: target.provider.clone(),
+                    model: target.model.clone(),
+                    status_code: Some(response.status.as_u16() as i32),
+                    outcome: "success",
+                    error_message: None,
+                    first_token_ms: None,
+                    duration_ms: duration,
+                });
+                log_attempts(&writer, ctx, &attempts);
+                write_request(
+                    &writer, ctx, response.status.as_u16() as i32,
+                    Some(&target.provider), Some(&target.model), &attempts,
+                    None, usage.as_ref(), None, now_ms() - ctx.started_at_ms,
+                );
+                return Ok(FinalResponse {
+                    status: response.status,
+                    headers: response.headers,
+                    body: FinalBody::Buffered(response.body),
+                    attempts,
+                });
+            }
+            Ok(AttemptOutcome::Committed(commit)) => {
+                let StreamCommit {
+                    status: commit_status,
+                    headers: commit_headers,
+                    buffered,
+                    upstream,
+                    first_token_ms,
+                } = *commit;
+                let commit = StreamCommit {
+                    status: commit_status,
+                    headers: HeaderMap::new(),
+                    buffered,
+                    upstream,
+                    first_token_ms,
+                };
+                let commit_headers = commit_headers;
+                state
+                    .circuits
+                    .lock()
+                    .unwrap()
+                    .record_success(&target.provider, Instant::now());
+                attempts.push(AttemptLog {
+                    attempt: attempt_number,
+                    provider: target.provider.clone(),
+                    model: target.model.clone(),
+                    status_code: Some(commit_status.as_u16() as i32),
+                    outcome: "success",
+                    error_message: None,
+                    first_token_ms,
+                    duration_ms: duration,
+                });
+                log_attempts(&writer, ctx, &attempts);
+                let commit_info = CommitInfo {
+                    ctx: ctx.clone(),
+                    attempts: attempts.clone(),
+                    status: commit_status.as_u16() as i32,
+                    provider: target.provider.clone(),
+                    model: target.model.clone(),
+                    first_token_ms,
+                    started: ctx.started_at_ms,
+                    writer: writer.clone(),
+                };
+                let receiver = spawn_stream_pump(
+                    commit,
+                    commit_info,
+                    protocol,
+                    config.server.stream_idle_timeout_ms,
+                );
+                return Ok(FinalResponse {
+                    status: commit_status,
+                    headers: commit_headers,
+                    body: FinalBody::Stream(receiver),
+                    attempts,
+                });
+            }
+            Err(AttemptFailure::Passthrough(response)) => {
+                attempts.push(AttemptLog {
+                    attempt: attempt_number,
+                    provider: target.provider.clone(),
+                    model: target.model.clone(),
+                    status_code: Some(response.status.as_u16() as i32),
+                    outcome: "http_status",
+                    error_message: None,
+                    first_token_ms: None,
+                    duration_ms: duration,
+                });
+                log_attempts(&writer, ctx, &attempts);
+                write_request(
+                    &writer, ctx, response.status.as_u16() as i32,
+                    Some(&target.provider), Some(&target.model), &attempts,
+                    None, None, None, now_ms() - ctx.started_at_ms,
+                );
+                return Ok(FinalResponse {
+                    status: response.status,
+                    headers: response.headers,
+                    body: FinalBody::Buffered(response.body),
+                    attempts,
+                });
+            }
+            Err(AttemptFailure::Stop { status, message, outcome }) => {
+                attempts.push(AttemptLog {
+                    attempt: attempt_number,
+                    provider: target.provider.clone(),
+                    model: target.model.clone(),
+                    status_code: Some(status.as_u16() as i32),
+                    outcome,
+                    error_message: Some(message.clone()),
+                    first_token_ms: None,
+                    duration_ms: duration,
+                });
+                log_attempts(&writer, ctx, &attempts);
+                write_request(
+                    &writer, ctx, status.as_u16() as i32,
+                    Some(&target.provider), Some(&target.model), &attempts,
+                    Some(&message), None, None, now_ms() - ctx.started_at_ms,
+                );
+                return Err(FinalError { status, message, attempts });
+            }
+            Err(AttemptFailure::Transfer { status, outcome, error }) => {
+                attempts.push(AttemptLog {
+                    attempt: attempt_number,
+                    provider: target.provider.clone(),
+                    model: target.model.clone(),
+                    status_code: status,
+                    outcome,
+                    error_message: error.clone(),
+                    first_token_ms: None,
+                    duration_ms: duration,
+                });
+                state.circuits.lock().unwrap().record_failure(
+                    &target.provider, Instant::now(), error.clone(),
+                );
+                if let Some(error) = error {
+                    last_errors.push(format!("{}: {error}", target.provider));
+                }
+            }
+        }
+    }
+
+    log_attempts(&writer, ctx, &attempts);
+    let summary = if all_open {
+        format!(
+            "all providers for `{}` ({}) are cooling down after failures: {}",
+            ctx.external_model, protocol.key(), last_errors.join("; ")
+        )
+    } else {
+        format!(
+            "all providers failed for `{}` ({}): {}",
+            ctx.external_model, protocol.key(), last_errors.join("; ")
+        )
+    };
+    write_request(
+        &writer, ctx, 503, None, None, &attempts,
+        Some(&summary), None, None, now_ms() - ctx.started_at_ms,
+    );
+    Err(FinalError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        message: summary,
+        attempts,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attempt_target(
+    state: &AppState,
+    config: &Config,
+    scripts: &Scripts,
+    provider: &Provider,
+    protocol: Protocol,
+    target: &ResolvedTarget,
+    inbound: &HeaderMap,
+    payload: &Value,
+    ctx: &RequestContext,
+) -> Result<AttemptOutcome, AttemptFailure> {
+    let mut body = payload.clone();
+    body["model"] = Value::String(target.model.clone());
+    let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    if protocol == Protocol::Chat && stream && provider_injects_usage(config, provider) {
+        let has_flag = body
+            .get("stream_options")
+            .and_then(|o| o.get("include_usage"))
+            .is_some();
+        if !has_flag {
+            body["stream_options"] = serde_json::json!({"include_usage": true});
+        }
+    }
+    let url = format!("{}{}", provider_base(provider, protocol), protocol.suffix());
+    let headers = crate::headers::outbound_headers(provider, protocol, inbound, "identity");
+    let mut request = state.http.post(&url).headers(headers).json(&body);
+    if !stream {
+        // A non-streaming request is bounded as a whole.
+        request = request.timeout(Duration::from_millis(config.server.non_stream_timeout_ms));
+    }
+    let started = Instant::now();
+    let send = request.send();
+    let response = if stream {
+        // A stream is bounded at its first byte, not by a total timeout:
+        // waiting for the headers counts as waiting for the first byte.
+        match tokio::time::timeout(
+            Duration::from_millis(config.server.stream_first_byte_timeout_ms),
+            send,
+        )
+        .await
+        {
+            Err(_) => {
+                return Err(AttemptFailure::Transfer {
+                    status: None,
+                    outcome: "timeout",
+                    error: Some("first byte timeout".into()),
+                });
+            }
+            Ok(Err(error)) => {
+                let outcome = if error.is_timeout() { "timeout" } else { "transport" };
+                return Err(AttemptFailure::Transfer {
+                    status: None,
+                    outcome,
+                    error: Some(error.to_string()),
+                });
+            }
+            Ok(Ok(response)) => response,
+        }
+    } else {
+        match send.await {
+            Ok(response) => response,
+            Err(error) => {
+                let outcome = if error.is_timeout() { "timeout" } else { "transport" };
+                return Err(AttemptFailure::Transfer {
+                    status: None,
+                    outcome,
+                    error: Some(error.to_string()),
+                });
+            }
+        }
+    };
+    let status = response.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let text = response.text().await.unwrap_or_default();
+        let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let message = sse::extract_error_message(protocol, &parsed)
+            .unwrap_or_else(|| truncate(&text, 1024));
+        if is_transfer_status(config, code)
+            || script_transfer(state, scripts, ctx, target, code as i32, &message, &text).transfer
+        {
+            return Err(AttemptFailure::Transfer {
+                status: Some(code as i32),
+                outcome: "http_status",
+                error: Some(format!("{code}: {message}")),
+            });
+        }
+        return Err(AttemptFailure::Passthrough(UpstreamResponse {
+            status,
+            headers: HeaderMap::new(),
+            body: Bytes::from(text),
+        }));
+    }
+
+    if !stream {
+        let headers = response_headers(&response);
+        let bytes = match response.bytes().await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return Err(AttemptFailure::Transfer {
+                    status: Some(status.as_u16() as i32),
+                    outcome: "transport",
+                    error: Some(error.to_string()),
+                });
+            }
+        };
+        let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        if json.get("error").is_some_and(|e| !e.is_null())
+            && let Some(message) = sse::extract_error_message(protocol, &json)
+        {
+            let decision = script_transfer(state, scripts, ctx, target, 200, &message, &bytes_lossy(&bytes));
+            return Err(if decision.transfer {
+                AttemptFailure::Transfer {
+                    status: Some(200),
+                    outcome: "script",
+                    error: Some(message),
+                }
+            } else {
+                AttemptFailure::Stop {
+                    status: StatusCode::BAD_GATEWAY,
+                    message,
+                    outcome: "http_status",
+                }
+            });
+        }
+        // A script may also transfer a 2xx body it dislikes.
+        let body_text = bytes_lossy(&bytes);
+        let decision = scripts.should_transfer(
+            &ctx.external_model,
+            &ScriptInput {
+                status: 200,
+                error_message: "",
+                body: &body_text,
+                headers: &[],
+                provider: &target.provider,
+                model: &target.model,
+                attempt: 1,
+                first_token_ms: -1,
+            },
+        );
+        if decision.transfer {
+            return Err(AttemptFailure::Transfer {
+                status: Some(200),
+                outcome: "script",
+                error: decision.error.or_else(|| Some("script matched".into())),
+            });
+        }
+        let usage = sse::extract_usage(protocol, &json);
+        return Ok(AttemptOutcome::Buffered {
+            response: UpstreamResponse {
+                status,
+                headers,
+                body: bytes,
+            },
+            usage,
+        });
+    }
+
+    // Streaming: buffer until the first content event (the commit point).
+    let headers = response_headers(&response);
+    let mut upstream = response;
+    let mut splitter = SseSplitter::new();
+    let mut buffered: Vec<SseEvent> = Vec::new();
+    let mut first_token_ms: Option<i64> = None;
+    let first_byte_deadline = Duration::from_millis(config.server.stream_first_byte_timeout_ms);
+    loop {
+        let chunk = match tokio::time::timeout(first_byte_deadline, upstream.chunk()).await {
+            Err(_) => {
+                return Err(AttemptFailure::Transfer {
+                    status: Some(200),
+                    outcome: "timeout",
+                    error: Some("first byte timeout".into()),
+                });
+            }
+            Ok(Err(error)) => {
+                return Err(AttemptFailure::Transfer {
+                    status: Some(200),
+                    outcome: "transport",
+                    error: Some(error.to_string()),
+                });
+            }
+            Ok(Ok(None)) => break,
+            Ok(Ok(Some(chunk))) => chunk,
+        };
+        let mut committed = false;
+        for event in splitter.push(&chunk) {
+            match sse::classify(protocol, event.event.as_deref(), &event.data) {
+                SseClass::Content => {
+                    if first_token_ms.is_none() {
+                        first_token_ms = Some(started.elapsed().as_millis() as i64);
+                    }
+                    buffered.push(event);
+                    committed = true;
+                    break;
+                }
+                SseClass::Error(message) => {
+                    let body_text = format!("{}{}", event.event.clone().unwrap_or_default(), event.data);
+                    let decision = scripts.should_transfer(
+                        &ctx.external_model,
+                        &ScriptInput {
+                            status: 200,
+                            error_message: &message,
+                            body: &body_text,
+                            headers: &[],
+                            provider: &target.provider,
+                            model: &target.model,
+                            attempt: 1,
+                            first_token_ms: -1,
+                        },
+                    );
+                    // No script → transfer (default); script false → stop.
+                    return Err(if !decision.from_script || decision.transfer {
+                        AttemptFailure::Transfer {
+                            status: Some(200),
+                            outcome: "http_status",
+                            error: Some(message),
+                        }
+                    } else {
+                        AttemptFailure::Stop {
+                            status: StatusCode::BAD_GATEWAY,
+                            message,
+                            outcome: "http_status",
+                        }
+                    });
+                }
+                SseClass::Meta | SseClass::Ignore => buffered.push(event),
+            }
+        }
+        if committed {
+            break;
+        }
+    }
+    Ok(AttemptOutcome::Committed(Box::new(StreamCommit {
+        status,
+        headers,
+        buffered,
+        upstream,
+        first_token_ms,
+    })))
+}
+
+fn script_transfer(
+    _state: &AppState,
+    scripts: &Scripts,
+    ctx: &RequestContext,
+    target: &ResolvedTarget,
+    status: i32,
+    message: &str,
+    body: &str,
+) -> mix_core::script::ScriptDecision {
+    scripts.should_transfer(
+        &ctx.external_model,
+        &ScriptInput {
+            status: status as u16,
+            error_message: message,
+            body,
+            headers: &[],
+            provider: &target.provider,
+            model: &target.model,
+            attempt: 1,
+            first_token_ms: -1,
+        },
+    )
+}
+
+fn bytes_lossy(bytes: &Bytes) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn response_headers(response: &reqwest::Response) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for (name, value) in response.headers() {
+        if name == "content-length" || name == "transfer-encoding" || name == "connection" {
+            continue;
+        }
+        headers.append(name.clone(), value.clone());
+    }
+    headers
+}
+
+fn provider_injects_usage(config: &Config, provider: &Provider) -> bool {
+    provider
+        .inject_stream_usage
+        .unwrap_or(config.server.inject_stream_usage)
+}
+
+fn is_transfer_status(config: &Config, code: u16) -> bool {
+    if config.failover.status.contains(&code) {
+        return true;
+    }
+    matches!(code, 401 | 403) && config.failover.transfer_on_401_403
+}
+
+fn truncate(text: &str, limit: usize) -> String {
+    text.chars().take(limit).collect()
+}
+
+/// Everything the streaming pump needs to finish the request log row.
+struct CommitInfo {
+    ctx: RequestContext,
+    attempts: Vec<AttemptLog>,
+    status: i32,
+    provider: String,
+    model: String,
+    first_token_ms: Option<i64>,
+    started: i64,
+    writer: LogWriter,
+}
+
+/// Deliver the buffered events, then the rest of the upstream stream.
+fn spawn_stream_pump(
+    commit: StreamCommit,
+    info: CommitInfo,
+    protocol: Protocol,
+    idle_timeout_ms: u64,
+) -> tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+    tokio::spawn(async move {
+        let StreamCommit {
+            buffered,
+            mut upstream,
+            ..
+        } = commit;
+        let mut usage = Usage::default();
+        let mut error_message: Option<String> = None;
+        for event in buffered {
+            if let Ok(json) = serde_json::from_str::<Value>(&event.data)
+                && let Some(event_usage) = sse::extract_usage(protocol, &json)
+            {
+                usage.merge(event_usage);
+            }
+            let bytes = render_event(&event);
+            if tx.send(Ok(bytes)).await.is_err() {
+                error_message = Some("client disconnected".into());
+                break;
+            }
+        }
+        let mut splitter = SseSplitter::new();
+        let idle = Duration::from_millis(idle_timeout_ms);
+        while error_message.is_none() {
+            let chunk = match tokio::time::timeout(idle, upstream.chunk()).await {
+                Err(_) => {
+                    error_message = Some("stream idle timeout".into());
+                    let _ = tx
+                        .send(Err(std::io::Error::other("stream idle timeout")))
+                        .await;
+                    break;
+                }
+                Ok(chunk) => chunk,
+            };
+            match chunk {
+                Ok(Some(chunk)) => {
+                    for event in splitter.push(&chunk) {
+                        if let Ok(json) = serde_json::from_str::<Value>(&event.data)
+                            && let Some(event_usage) = sse::extract_usage(protocol, &json)
+                        {
+                            usage.merge(event_usage);
+                        }
+                    }
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        error_message = Some("client disconnected".into());
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    error_message = Some(error.to_string());
+                    break;
+                }
+            }
+        }
+        drop(tx);
+        let usage = (!usage.is_empty()).then_some(usage);
+        write_request(
+            &info.writer,
+            &info.ctx,
+            info.status,
+            Some(&info.provider),
+            Some(&info.model),
+            &info.attempts,
+            error_message.as_deref(),
+            usage.as_ref(),
+            info.first_token_ms,
+            now_ms() - info.started,
+        );
+    });
+    rx
+}
+
+fn render_event(event: &SseEvent) -> Bytes {
+    let mut text = String::new();
+    if let Some(name) = &event.event {
+        text.push_str("event: ");
+        text.push_str(name);
+        text.push('\n');
+    }
+    for line in event.data.split('\n') {
+        text.push_str("data: ");
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.push('\n');
+    Bytes::from(text)
+}
+
+fn log_attempts(writer: &LogWriter, ctx: &RequestContext, attempts: &[AttemptLog]) {
+    for attempt in attempts {
+        writer.attempt(&AttemptRecord {
+            request_id: ctx.request_id.clone(),
+            attempt: attempt.attempt,
+            provider: attempt.provider.clone(),
+            model: attempt.model.clone(),
+            status_code: attempt.status_code,
+            outcome: attempt.outcome.to_string(),
+            error_message: attempt.error_message.clone(),
+            first_token_ms: attempt.first_token_ms,
+            duration_ms: attempt.duration_ms,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_request(
+    writer: &LogWriter,
+    ctx: &RequestContext,
+    status: i32,
+    provider: Option<&str>,
+    model: Option<&str>,
+    attempts: &[AttemptLog],
+    error: Option<&str>,
+    usage: Option<&Usage>,
+    first_token_ms: Option<i64>,
+    duration_ms: i64,
+) {
+    writer.request(&RequestRecord {
+        request_id: ctx.request_id.clone(),
+        started_at_ms: ctx.started_at_ms,
+        protocol: ctx.protocol,
+        external_model: ctx.external_model.clone(),
+        stream: ctx.stream,
+        status_code: status,
+        final_provider: provider.map(str::to_string),
+        final_model: model.map(str::to_string),
+        attempts: attempts.len() as u32,
+        failover: attempts.len() > 1,
+        input_tokens: usage.and_then(|u| u.input_tokens),
+        output_tokens: usage.and_then(|u| u.output_tokens),
+        cache_read_tokens: usage.and_then(|u| u.cache_read_tokens),
+        cache_creation_tokens: usage.and_then(|u| u.cache_creation_tokens),
+        latency_ms: first_token_ms,
+        first_token_ms,
+        duration_ms,
+        error_message: error.map(str::to_string),
+        client: ctx.client.clone(),
+        session_id: ctx.session_id.clone(),
+    });
+}
+
+/// Shared circuit state.
+pub type SharedCircuits = Arc<Mutex<Circuits>>;
+
+/// Shared script state.
+pub type SharedScripts = Arc<arc_swap::ArcSwap<Scripts>>;

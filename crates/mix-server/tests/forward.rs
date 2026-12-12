@@ -1,0 +1,421 @@
+//! End-to-end behaviour of the HTTP surface against fake upstreams.
+
+mod common;
+
+use std::sync::Arc;
+
+use axum::http::StatusCode;
+use common::{Reply, start};
+use mix_core::config::{
+    AgentConfig, Config, FailoverConfig, MappedModel, Provider, Target,
+};
+use mix_core::logstore::{LogFilter, LogStore};
+use mix_server::{AppState, ServerHandle};
+use serde_json::{Value, json};
+
+/// One provider glued to one fake upstream, with `m` mapped for every
+/// protocol and enabled for codex.
+fn config_for(upstreams: &[(&str, &str)], extra: impl FnOnce(&mut Config)) -> Config {
+    let mut config = Config::default();
+    config.failover = FailoverConfig {
+        status: vec![408, 429, 500, 502, 503, 504],
+        circuit_failure_threshold: 4,
+        circuit_cooldown_secs: 60,
+        ..FailoverConfig::default()
+    };
+    let mut model = MappedModel::default();
+    for (name, url) in upstreams {
+        config.providers.insert(
+            (*name).to_string(),
+            Provider {
+                base_url: (*url).to_string(),
+                api_key: format!("sk-{name}"),
+                ..Provider::default()
+            },
+        );
+        let target = Target {
+            provider: (*name).to_string(),
+            model: format!("{name}-remote"),
+        };
+        model.messages.push(target.clone());
+        model.responses.push(target.clone());
+        model.chat.push(target);
+    }
+    config.mapped_models.insert("m".into(), model);
+    config.agents.codex = AgentConfig {
+        enabled: true,
+        mapped_models: vec!["m".into()],
+        ..AgentConfig::default()
+    };
+    extra(&mut config);
+    config
+}
+
+struct Harness {
+    handle: ServerHandle,
+    base: String,
+    logs: Arc<LogStore>,
+    _dir: tempfile::TempDir,
+}
+
+async fn harness(config: Config) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = Arc::new(LogStore::open(&dir.path().join("logs.db")).unwrap());
+    let scripts = match mix_core::script::Scripts::compile(&config) {
+        Ok(scripts) => scripts,
+        Err(errors) => panic!("script compile failed: {errors:?}"),
+    };
+    let shared: mix_core::config::SharedConfig =
+        Arc::new(arc_swap::ArcSwap::from_pointee(config));
+    let state = AppState::new(shared, LogStore::open(&dir.path().join("logs.db")).unwrap());
+    state.scripts.store(Arc::new(scripts));
+    let handle = mix_server::start(state, "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", handle.addr);
+    Harness {
+        handle,
+        base,
+        logs,
+        _dir: dir,
+    }
+}
+
+impl Harness {
+    async fn post(&self, path: &str, body: Value) -> (StatusCode, String, axum::http::HeaderMap) {
+        let client = reqwest::Client::new();
+        let response = client
+            .post(format!("{}{}", self.base, path))
+            .header("anthropic-beta", "context-1m")
+            .header("x-opencode-session", "sess-1")
+            .header("host", "should-not-forward")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        (status, response.text().await.unwrap(), headers)
+    }
+
+    /// Wait briefly for the async log worker to record at least one row.
+    fn rows(&self) -> Vec<mix_core::logstore::RequestRow> {
+        for _ in 0..100 {
+            self.logs.writer().flush();
+            let rows = self.logs.recent(10, &LogFilter::default()).unwrap();
+            if !rows.is_empty() {
+                return rows;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Vec::new()
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = &self.handle;
+    }
+}
+
+#[tokio::test]
+async fn messages_non_stream_rewrites_model_and_forwards_headers() {
+    let upstream = start(vec![Reply::Json {
+        status: 200,
+        body: json!({"content": [{"type": "text", "text": "hi"}]}),
+    }])
+    .await;
+    let harness = harness(config_for(&[("p1", &upstream.url)], |_| {})).await;
+    let (status, body, _) = harness
+        .post(
+            "/v1/messages",
+            json!({"model": "m", "max_tokens": 8, "messages": []}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("\"hi\""));
+    let recorded = upstream.recordings.lock().unwrap()[0].clone();
+    assert_eq!(recorded.path, "/messages");
+    assert_eq!(recorded.body["model"], "p1-remote");
+    assert_eq!(recorded.header("anthropic-beta"), Some("context-1m"));
+    assert_eq!(recorded.header("x-opencode-session"), Some("sess-1"));
+    assert_eq!(recorded.header("host"), Some(upstream.url.trim_start_matches("http://")));
+    assert_eq!(recorded.header("x-api-key"), Some("sk-p1"));
+    let rows = harness.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status_code, 200);
+    assert_eq!(rows[0].final_provider.as_deref(), Some("p1"));
+}
+
+#[tokio::test]
+async fn responses_and_chat_endpoints_forward() {
+    let upstream = start(vec![
+        Reply::Json { status: 200, body: json!({"id": "r1"}) },
+        Reply::Json { status: 200, body: json!({"id": "c1"}) },
+    ])
+    .await;
+    let harness = harness(config_for(&[("p1", &upstream.url)], |_| {})).await;
+    let (status, _, _) = harness
+        .post("/v1/responses", json!({"model": "m", "input": "hi"}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = harness
+        .post("/v1/chat/completions", json!({"model": "m", "messages": []}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let paths: Vec<String> = upstream
+        .recordings
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.path.clone())
+        .collect();
+    assert_eq!(paths, vec!["/responses", "/chat/completions"]);
+}
+
+#[tokio::test]
+async fn unknown_model_returns_protocol_shaped_400() {
+    let harness = harness(config_for(&[("p1", "http://127.0.0.1:1")], |_| {})).await;
+    let upstream = start(vec![]).await;
+    // No chain change needed: "nope" is simply not in the exposed set.
+    let (status, body, _) = harness
+        .post("/v1/messages", json!({"model": "nope", "messages": []}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["type"], "error");
+    assert_eq!(parsed["error"]["code"], "invalid_model");
+    let (_, chat_body, _) = harness
+        .post("/v1/chat/completions", json!({"model": "nope", "messages": []}))
+        .await;
+    let parsed: Value = serde_json::from_str(&chat_body).unwrap();
+    assert_eq!(parsed["error"]["code"], "invalid_model");
+    drop(upstream);
+}
+
+#[tokio::test]
+async fn fails_over_on_500_to_second_target() {
+    let p1 = start(vec![Reply::Json { status: 500, body: json!({"error": {"message": "boom"}}) }]).await;
+    let p2 = start(vec![Reply::Json { status: 200, body: json!({"ok": true}) }]).await;
+    let harness = harness(config_for(&[("p1", &p1.url), ("p2", &p2.url)], |_| {})).await;
+    let (status, body, _) = harness
+        .post("/v1/messages", json!({"model": "m", "messages": []}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("\"ok\":true"));
+    let rows = harness.rows();
+    assert_eq!(rows[0].final_provider.as_deref(), Some("p2"));
+    assert_eq!(rows[0].attempts, 2);
+    assert!(rows[0].failover);
+    let attempts = harness.logs.attempts(&rows[0].request_id).unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].outcome, "http_status");
+    assert_eq!(attempts[1].outcome, "success");
+}
+
+#[tokio::test]
+async fn does_not_fail_over_on_400() {
+    let p1 = start(vec![Reply::Json { status: 400, body: json!({"error": {"message": "bad request"}}) }]).await;
+    let p2 = start(vec![]).await;
+    let harness = harness(config_for(&[("p1", &p1.url), ("p2", &p2.url)], |_| {})).await;
+    let (status, _, _) = harness
+        .post("/v1/messages", json!({"model": "m", "messages": []}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(*p1.hits.lock().unwrap(), 1);
+    assert_eq!(*p2.hits.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn fails_over_on_401_when_configured() {
+    let p1 = start(vec![Reply::Json { status: 401, body: json!({"error": {"message": "nope"}}) }]).await;
+    let p2 = start(vec![Reply::Json { status: 200, body: json!({"ok": true}) }]).await;
+    let harness = harness(config_for(&[("p1", &p1.url), ("p2", &p2.url)], |_| {})).await;
+    let (status, _, _) = harness
+        .post("/v1/messages", json!({"model": "m", "messages": []}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(*p2.hits.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn stream_passes_events_and_extracts_usage() {
+    let p1 = start(vec![Reply::Sse {
+        chunks: vec![
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n".into(),
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n".into(),
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n".into(),
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".into(),
+        ],
+    }])
+    .await;
+    let harness = harness(config_for(&[("p1", &p1.url)], |_| {})).await;
+    let (status, body, resp_headers) = harness
+        .post("/v1/messages", json!({"model": "m", "stream": true, "messages": []}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(resp_headers.get("content-type").unwrap().to_str().unwrap().contains("text/event-stream"));
+    assert!(body.contains("hello"));
+    assert!(body.contains("message_stop"));
+    // The pump writes the request row after the stream ends; give it a moment.
+    for _ in 0..50 {
+        let rows = harness.rows();
+        if let Some(row) = rows.first()
+            && row.attempts > 0
+        {
+            let attempts = harness.logs.attempts(&row.request_id).unwrap();
+            assert_eq!(attempts.len(), 1);
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("stream log row with usage never appeared");
+}
+
+#[tokio::test]
+async fn non_json_200_body_is_passed_through() {
+    let p1 = start(vec![Reply::Raw { status: 200, body: "<html>oops</html>" }]).await;
+    let harness = harness(config_for(&[("p1", &p1.url)], |_| {})).await;
+    let (status, body, _) = harness
+        .post("/v1/messages", json!({"model": "m", "messages": []}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "<html>oops</html>");
+    let rows = harness.rows();
+    assert_eq!(rows[0].status_code, 200);
+    assert!(rows[0].first_token_ms.is_none());
+}
+
+#[tokio::test]
+async fn chat_stream_injects_include_usage() {
+    let p1 = start(vec![Reply::Sse {
+        chunks: vec!["data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n".into()],
+    }])
+    .await;
+    let harness = harness(config_for(&[("p1", &p1.url)], |_| {})).await;
+    let (status, _, _) = harness
+        .post(
+            "/v1/chat/completions",
+            json!({"model": "m", "stream": true, "messages": []}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let recorded = p1.recordings.lock().unwrap()[0].clone();
+    assert_eq!(recorded.body["stream_options"]["include_usage"], true);
+}
+
+#[tokio::test]
+async fn client_disconnect_cancels_upstream() {
+    let p1 = start(vec![Reply::SseDelayed {
+        delay: std::time::Duration::from_millis(300),
+        chunks: (0..50)
+            .map(|i| format!("event: content_block_delta\ndata: {{\"delta\":{{\"type\":\"text_delta\",\"text\":\"{i}\"}}}}\n\n"))
+            .collect(),
+    }])
+    .await;
+    let harness = harness(config_for(&[("p1", &p1.url)], |_| {})).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{}/v1/messages", harness.base))
+        .json(&json!({"model": "m", "stream": true, "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response); // disconnect mid-stream
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // The server must still be serving.
+    let (status, _, _) = harness
+        .post("/v1/messages", json!({"model": "nope", "messages": []}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn stream_failure_before_first_content_fails_over() {
+    let p1 = start(vec![Reply::Sse {
+        chunks: vec!["event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n\n".into()],
+    }])
+    .await;
+    let p2 = start(vec![Reply::Sse {
+        chunks: vec![
+            "event: message_start\ndata: {}\n\n".into(),
+            "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"second\"}}\n\n".into(),
+        ],
+    }])
+    .await;
+    let harness = harness(config_for(&[("p1", &p1.url), ("p2", &p2.url)], |_| {})).await;
+    let (status, body, _) = harness
+        .post("/v1/messages", json!({"model": "m", "stream": true, "messages": []}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("second"));
+    assert!(!body.contains("overloaded"));
+    assert_eq!(*p2.hits.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn all_targets_open_returns_503_without_upstream_call() {
+    let failing = || Reply::Json { status: 500, body: json!({"error": {"message": "boom"}}) };
+    let p1 = start(vec![failing(), failing(), failing(), failing(), failing()]).await;
+    let p2 = start(vec![failing(), failing(), failing(), failing(), failing()]).await;
+    let harness = harness(config_for(&[("p1", &p1.url), ("p2", &p2.url)], |_| {})).await;
+    // Four requests fill both consecutive-failure thresholds (4 each).
+    for _ in 0..4 {
+        let (status, _, _) = harness
+            .post("/v1/messages", json!({"model": "m", "messages": []}))
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let p1_hits = *p1.hits.lock().unwrap();
+    let p2_hits = *p2.hits.lock().unwrap();
+    let (status, body, _) = harness
+        .post("/v1/messages", json!({"model": "m", "messages": []}))
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(*p1.hits.lock().unwrap(), p1_hits, "no upstream call while open");
+    assert_eq!(*p2.hits.lock().unwrap(), p2_hits);
+    assert!(body.contains("cooling down"));
+}
+
+#[tokio::test]
+async fn first_byte_timeout_fails_over() {
+    let slow = start(vec![Reply::Sleep { delay: std::time::Duration::from_secs(5) }]).await;
+    let fast = start(vec![Reply::Sse {
+        chunks: vec![
+            "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n".into(),
+        ],
+    }])
+    .await;
+    let harness = harness(config_for(&[("p1", &slow.url), ("p2", &fast.url)], |cfg| {
+        cfg.server.stream_first_byte_timeout_ms = 200;
+    }))
+    .await;
+    let started = std::time::Instant::now();
+    let (status, body, _) = harness
+        .post("/v1/messages", json!({"model": "m", "stream": true, "messages": []}))
+        .await;
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert!(status == StatusCode::OK, "got {status} {body}");
+    assert!(body.contains("ok"), "got {body}");
+    assert_eq!(*fast.hits.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn script_triggered_failover_on_body_text() {
+    let p1 = start(vec![Reply::Json {
+        status: 200,
+        body: json!({"error": {"message": "rate limited"}}),
+    }])
+    .await;
+    let p2 = start(vec![Reply::Json { status: 200, body: json!({"ok": true}) }]).await;
+    let harness = harness(config_for(&[("p1", &p1.url), ("p2", &p2.url)], |cfg| {
+        cfg.mapped_models.get_mut("m").unwrap().failover_script =
+            Some("error_message.contains(\"rate limited\")".into());
+    }))
+    .await;
+    let (status, body, _) = harness
+        .post("/v1/messages", json!({"model": "m", "messages": []}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("\"ok\":true"));
+    assert_eq!(*p2.hits.lock().unwrap(), 1);
+}

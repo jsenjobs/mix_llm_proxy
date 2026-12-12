@@ -13,7 +13,7 @@ thiserror.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"] }
-rhai = "1"
+rhai = { version = "1", features = ["sync"] }
 tracing.workspace = true
 arc-swap = "1"
 serde_yaml = "0.9"
