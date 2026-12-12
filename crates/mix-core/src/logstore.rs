@@ -47,7 +47,7 @@ pub struct AttemptRecord {
     pub duration_ms: i64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LogFilter {
     pub protocol: Option<Protocol>,
     pub model: Option<String>,

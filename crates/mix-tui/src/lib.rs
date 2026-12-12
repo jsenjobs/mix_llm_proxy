@@ -1,1 +1,170 @@
-//! Terminal UI (implemented in later tasks).
+//! mix_llm_proxy terminal UI: an nsh component tree hosted on a ratatui surface.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use nsh_platform_tui::{App, AppOptions, AppView, Root, RunEvent};
+use ratatui_core::terminal::Terminal;
+use ratatui_crossterm::CrosstermBackend;
+
+pub mod app;
+pub mod keys;
+pub mod pages;
+pub mod state;
+
+use state::Gateway;
+
+/// Run the UI until the user quits.
+pub fn run(config_path: PathBuf) -> anyhow::Result<()> {
+    let config = if config_path.exists() {
+        mix_core::config::Config::load(&config_path)?
+    } else {
+        // First run: seed a valid empty configuration so the UI can start.
+        let config = mix_core::config::Config::default();
+        config.save(&config_path)?;
+        config
+    };
+    let gateway = Gateway::start(config_path, config)?;
+    let result = run_surface(gateway);
+    result
+}
+
+fn run_surface(gateway: Gateway) -> anyhow::Result<()> {
+    let gateway = Arc::new(gateway);
+    app::install(gateway.clone());
+    let (wake_tx, wake_rx) = crossbeam_channel::unbounded::<()>();
+    let mut options = AppOptions::default();
+    options.wake = Some(Arc::new(move || {
+        let _ = wake_tx.send(());
+    }));
+    options.cache = nsh_engine::CacheOptions::off();
+    options.limits = nsh_engine::Limits::standalone();
+    let mut view = AppView::new(options);
+    view.load(App::Rust(Root::of::<app::App>()))?;
+
+    let mut session = terminal::Session::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::BufWriter::new(std::io::stdout())))?;
+    let quit = app::quit_signal();
+    let result = nsh_platform_tui::run_app(&mut terminal, &mut view, |timeout| {
+        if quit.get() {
+            return Ok(RunEvent::Exit);
+        }
+        // Wake early on UI events so the gateway's messages render promptly.
+        let result = wake_rx.recv_timeout(timeout.min(Duration::from_millis(100)));
+        if result.is_ok() {
+            return Ok(RunEvent::Redraw);
+        }
+        match terminal::poll_crossterm()? {
+            Some(event) => Ok(terminal::convert(event)),
+            None => Ok(RunEvent::Idle),
+        }
+    });
+    session.restore()?;
+    gateway.stop();
+    result.map_err(|error| anyhow::anyhow!(error.to_string()))
+}
+
+/// Terminal session management: alternate screen + raw mode, restored on drop.
+mod terminal {
+    use std::io::Write;
+
+    use nsh_platform_tui::RunEvent;
+    use ratatui_crossterm::crossterm;
+
+    pub struct Session {
+        restored: bool,
+    }
+
+    impl Session {
+        pub fn enter() -> std::io::Result<Session> {
+            crossterm::terminal::enable_raw_mode()?;
+            let mut stdout = std::io::stdout();
+            crossterm::execute!(
+                stdout,
+                crossterm::terminal::EnterAlternateScreen,
+                crossterm::cursor::Hide,
+                crossterm::terminal::Clear(crossterm::terminal::ClearType::All)
+            )?;
+            stdout.flush()?;
+            Ok(Session { restored: false })
+        }
+
+        pub fn restore(&mut self) -> std::io::Result<()> {
+            if self.restored {
+                return Ok(());
+            }
+            self.restored = true;
+            let mut stdout = std::io::stdout();
+            crossterm::execute!(
+                stdout,
+                crossterm::cursor::Show,
+                crossterm::terminal::LeaveAlternateScreen
+            )?;
+            crossterm::terminal::disable_raw_mode()?;
+            stdout.flush()
+        }
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            let _ = self.restore();
+        }
+    }
+
+    /// Poll once for terminal input.
+    pub fn poll_crossterm() -> std::io::Result<Option<crossterm::event::Event>> {
+        use crossterm::event::{self, Event};
+        if event::poll(std::time::Duration::from_millis(0))? {
+            return Ok(Some(event::read()?));
+        }
+        Ok(None)
+    }
+
+    pub fn convert(event: crossterm::event::Event) -> RunEvent {
+        use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+
+        match event {
+            Event::Resize(..) => RunEvent::Redraw,
+            Event::FocusGained => RunEvent::Input(nsh_platform_tui::Input::Focus(true)),
+            Event::FocusLost => RunEvent::Input(nsh_platform_tui::Input::Focus(false)),
+            Event::Paste(text) => RunEvent::Input(nsh_platform_tui::Input::Paste(text)),
+            Event::Mouse(_) => RunEvent::Idle,
+            Event::Key(key) => {
+                let mut modifiers = nsh_platform_tui::Modifiers::default();
+                modifiers.ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                modifiers.alt = key.modifiers.contains(KeyModifiers::ALT);
+                modifiers.shift = key.modifiers.contains(KeyModifiers::SHIFT);
+                modifiers.cmd = key.modifiers.contains(KeyModifiers::SUPER);
+                let name = match key.code {
+                    KeyCode::Char(c) => c.to_string(),
+                    KeyCode::Enter => "enter".into(),
+                    KeyCode::Tab => "tab".into(),
+                    KeyCode::Backspace => "backspace".into(),
+                    KeyCode::Esc => "escape".into(),
+                    KeyCode::Up => "up".into(),
+                    KeyCode::Down => "down".into(),
+                    KeyCode::Left => "left".into(),
+                    KeyCode::Right => "right".into(),
+                    KeyCode::Home => "home".into(),
+                    KeyCode::End => "end".into(),
+                    KeyCode::PageUp => "pageup".into(),
+                    KeyCode::PageDown => "pagedown".into(),
+                    KeyCode::Delete => "delete".into(),
+                    KeyCode::Insert => "insert".into(),
+                    KeyCode::F(n) => format!("f{n}"),
+                    _ => return RunEvent::Idle,
+                };
+                let release = matches!(key.kind, KeyEventKind::Release);
+                if matches!(key.kind, KeyEventKind::Release) {
+                    return RunEvent::Idle;
+                }
+                RunEvent::Input(nsh_platform_tui::Input::Key {
+                    key: name,
+                    modifiers,
+                    release,
+                })
+            }
+        }
+    }
+}

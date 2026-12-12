@@ -1,0 +1,304 @@
+//! The root component: header, page tabs, page body and a status bar.
+
+use std::sync::Arc;
+use std::sync::OnceLock;
+
+use nsh_core::prelude::*;
+
+use crate::keys;
+use crate::state::Gateway;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Page {
+    #[default]
+    Overview,
+    Providers,
+    Models,
+    Agents,
+    Logs,
+    Settings,
+}
+
+pub const PAGES: [(Page, &str); 6] = [
+    (Page::Overview, "概览"),
+    (Page::Providers, "供应商"),
+    (Page::Models, "映射模型"),
+    (Page::Agents, "Agent"),
+    (Page::Logs, "日志"),
+    (Page::Settings, "设置"),
+];
+
+/// Signals shared by every page. nsh signals are runtime objects, so this
+/// lives in a thread-local installed once per engine.
+pub struct Ui {
+    pub page: Signal<Page>,
+    pub draft: Signal<ConfigDraft>,
+    pub status: Signal<String>,
+    pub gateway: Arc<Gateway>,
+    pub probe_cache: Signal<mix_core::probe::ProbeCache>,
+    pub takeover: Signal<std::collections::BTreeMap<String, String>>,
+    pub selected: Signal<std::collections::BTreeMap<Page, usize>>,
+    pub log_filter: Signal<mix_core::logstore::LogFilter>,
+    pub logs_paused: Signal<bool>,
+    /// Which protocol column is active on the mapped-models page.
+    pub protocol_tab: Signal<mix_core::protocol::Protocol>,
+    /// Set by the quit action.
+    pub quit: Signal<bool>,
+}
+
+/// A shareable handle to the UI signals for the pages module.
+#[derive(Clone, PartialEq)]
+pub struct ConfigDraft {
+    pub config: mix_core::config::Config,
+    pub dirty: bool,
+    /// Cursor of the mapped-models chain editor: (model, protocol) → index.
+    pub chain_cursor: std::collections::BTreeMap<(String, String), usize>,
+}
+
+impl Default for ConfigDraft {
+    fn default() -> Self {
+        Self {
+            config: mix_core::config::Config::default(),
+            dirty: false,
+            chain_cursor: Default::default(),
+        }
+    }
+}
+
+static INSTALLED: std::sync::Mutex<Option<Arc<Gateway>>> = std::sync::Mutex::new(None);
+
+/// Hand the gateway to the component tree; `run` calls this before loading.
+pub fn install(gateway: Arc<Gateway>) {
+    *INSTALLED.lock().unwrap() = Some(gateway);
+}
+
+fn gateway() -> Arc<Gateway> {
+    INSTALLED
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("app::install called before the component mounted")
+}
+
+thread_local! {
+    static UI: OnceLock<std::rc::Rc<Ui>> = const { OnceLock::new() };
+}
+
+/// The quit signal, created before the app mounts so the host loop can read it.
+thread_local! {
+    static QUIT: OnceLock<Signal<bool>> = const { OnceLock::new() };
+}
+
+/// The quit signal of the UI, which the terminal loop polls.
+pub fn quit_signal() -> Signal<bool> {
+    QUIT.with(|slot| *slot.get_or_init(|| signal(false)))
+}
+
+/// The UI signals, created on first access inside the engine.
+pub fn state() -> std::rc::Rc<Ui> {
+    UI.with(|slot| {
+        slot.get_or_init(|| {
+            let gateway = gateway();
+            let config = gateway.config.load_full();
+            let draft = ConfigDraft {
+                config: (*config).clone(),
+                dirty: false,
+                chain_cursor: Default::default(),
+            };
+            let probe_cache = crate::state::load_probe_cache(&gateway.home);
+            std::rc::Rc::new(Ui {
+                page: signal(Page::Overview),
+                draft: signal(draft),
+                status: signal(String::new()),
+                probe_cache: signal(probe_cache),
+                takeover: signal(Default::default()),
+                selected: signal(Default::default()),
+                log_filter: signal(mix_core::logstore::LogFilter::default()),
+                logs_paused: signal(false),
+                protocol_tab: signal(mix_core::protocol::Protocol::Responses),
+                quit: quit_signal(),
+                gateway,
+            })
+        })
+        .clone()
+    })
+}
+
+impl Ui {
+    /// Index of the selected row on `page`.
+    pub fn selected_index(&self, page: Page) -> usize {
+        self.selected.get().get(&page).copied().unwrap_or(0)
+    }
+
+    pub fn select(&self, page: Page, index: usize) {
+        self.selected.update(|map| {
+            map.insert(page, index);
+        });
+    }
+}
+
+#[component]
+pub fn App() -> impl IntoElement {
+    let ui = state();
+    let page = ui.page;
+    let status = ui.status;
+    let gateway = ui.gateway.clone();
+    let keys_gateway = gateway.clone();
+
+    install_keys();
+
+    view()
+        .flex_1()
+        .flex_col()
+        .bg(nsh_base::theme().background)
+        .text_color(nsh_base::theme().foreground)
+        .child(header(page))
+        .child(tabs(page))
+        .child(
+            view()
+                .flex_1()
+                .flex_col()
+                .p_2()
+                .child(dynamic(move || match page.get() {
+                    Page::Overview => crate::pages::overview::overview_page().into_element(),
+                    Page::Providers => crate::pages::providers::providers_page().into_element(),
+                    Page::Models => crate::pages::mapped_models::mapped_models_page().into_element(),
+                    Page::Agents => crate::pages::agents::agents_page().into_element(),
+                    Page::Logs => crate::pages::logs::logs_page().into_element(),
+                    Page::Settings => crate::pages::settings::settings_page().into_element(),
+                })),
+        )
+        .child(
+            view()
+                .h(px(22.0))
+                .px_2()
+                .flex_row()
+                .items_center()
+                .bg(nsh_base::theme().muted)
+                .child(text(move || status.get()).text_size(px(12.0)))
+                .child(view().flex_1())
+                .child(
+                    text(move || {
+                        let config = keys_gateway.config.load();
+                        keys::hint(&config.keys)
+                    })
+                    .text_size(px(12.0)),
+                ),
+        )
+}
+
+/// Bind the configured action table once per mount, and keep the running
+/// gateway's event queue drained.
+fn install_keys() {
+    let ui = state();
+    let config = ui.gateway.config.load();
+    let bindings = keys::bindings(&config.keys);
+    let bind = |action: &str, run: std::rc::Rc<dyn Fn()>| {
+        for key in bindings.get(action).cloned().unwrap_or_default() {
+            let run = run.clone();
+            on_key(&key, move |_| run());
+        }
+    };
+    let nav = ui.clone();
+    bind("list.down", std::rc::Rc::new(move || crate::pages::move_selection(&nav, 1)));
+    let nav = ui.clone();
+    bind("list.up", std::rc::Rc::new(move || crate::pages::move_selection(&nav, -1)));
+    let nav = ui.clone();
+    bind("page.next", std::rc::Rc::new(move || crate::pages::next_page(&nav, 1)));
+    let nav = ui.clone();
+    bind("page.prev", std::rc::Rc::new(move || crate::pages::next_page(&nav, -1)));
+    let app = ui.clone();
+    bind("save", std::rc::Rc::new(move || crate::pages::save(&app)));
+    let app = ui.clone();
+    bind("item.move_up", std::rc::Rc::new(move || crate::pages::move_item(&app, -1)));
+    let app = ui.clone();
+    bind("item.move_down", std::rc::Rc::new(move || crate::pages::move_item(&app, 1)));
+    let app = ui.clone();
+    bind("quit", std::rc::Rc::new(move || app.quit.set(true)));
+    // Drain gateway events into the UI twice a second.
+    let drained = ui.clone();
+    set_interval(std::time::Duration::from_millis(200), move || {
+        for event in drained.gateway.events.try_iter() {
+            match event {
+                crate::state::ServerEvent::ConfigReloaded => {
+                    let config = drained.gateway.config.load_full();
+                    drained.draft.update(|draft| draft.config = (*config).clone());
+                }
+                crate::state::ServerEvent::Error(error) => {
+                    drained.status.set(format!("网关错误: {error}"));
+                }
+                crate::state::ServerEvent::Listening(addr) => {
+                    drained.status.set(format!("已监听 {addr}"));
+                }
+                crate::state::ServerEvent::ProbeDone { provider, report } => {
+                    drained.probe_cache.update(|cache| {
+                        cache.0.insert(provider.clone(), report.clone());
+                    });
+                    drained.status.set(format!(
+                        "{provider}: {} 个模型",
+                        report.models.len()
+                    ));
+                }
+            }
+        }
+        let _ = drained.quit.get();
+    });
+}
+
+fn header(page: Signal<Page>) -> impl IntoElement {
+    let _ = page;
+    let gateway = state().gateway.clone();
+    let started = gateway.started_at;
+    let header_gateway = gateway.clone();
+    view()
+        .h(px(24.0))
+        .px_2()
+        .flex_row()
+        .items_center()
+        .bg(nsh_base::theme().primary)
+        .child(
+            text("mix_llm_proxy")
+                .text_size(px(13.0))
+                .text_color(nsh_base::theme().primary_foreground),
+        )
+        .child(view().w(px(12.0)))
+        .child(
+            text(move || {
+                let config = header_gateway.config.load();
+                let uptime = started.elapsed().as_secs();
+                format!(
+                    "{} · 上电 {:02}:{:02}:{:02}",
+                    config.server.listen,
+                    uptime / 3600,
+                    (uptime / 60) % 60,
+                    uptime % 60
+                )
+            })
+            .text_size(px(12.0))
+            .text_color(nsh_base::theme().primary_foreground),
+        )
+}
+
+fn tabs(page: Signal<Page>) -> impl IntoElement {
+    let mut row = view().h(px(24.0)).px_2().flex_row().items_center();
+    for (target, label) in PAGES {
+        row = row.child(
+            view()
+                .px_3()
+                .py_1()
+                .on_press(move || page.set(target))
+                .child(
+                    text(label.to_string())
+                        .text_size(px(13.0))
+                        .text_color(move || {
+                            if page.get() == target {
+                                nsh_base::theme().primary
+                            } else {
+                                nsh_base::theme().muted_foreground
+                            }
+                        }),
+                ),
+        );
+    }
+    row
+}
