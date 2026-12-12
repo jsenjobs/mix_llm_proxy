@@ -79,8 +79,10 @@ mod terminal {
             crossterm::execute!(
                 stdout,
                 crossterm::terminal::EnterAlternateScreen,
-                crossterm::cursor::Hide,
-                crossterm::terminal::Clear(crossterm::terminal::ClearType::All)
+                crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+                crossterm::event::EnableMouseCapture,
+                crossterm::event::EnableBracketedPaste,
+                crossterm::cursor::Hide
             )?;
             stdout.flush()?;
             Ok(Session { restored: false })
@@ -94,6 +96,8 @@ mod terminal {
             let mut stdout = std::io::stdout();
             crossterm::execute!(
                 stdout,
+                crossterm::event::DisableMouseCapture,
+                crossterm::event::DisableBracketedPaste,
                 crossterm::cursor::Show,
                 crossterm::terminal::LeaveAlternateScreen
             )?;
@@ -110,11 +114,30 @@ mod terminal {
 
     /// Poll once for terminal input.
     pub fn poll_crossterm() -> std::io::Result<Option<crossterm::event::Event>> {
-        use crossterm::event::{self, Event};
+        use crossterm::event;
         if event::poll(std::time::Duration::from_millis(0))? {
             return Ok(Some(event::read()?));
         }
         Ok(None)
+    }
+
+    fn modifiers_of(mods: crossterm::event::KeyModifiers) -> nsh_platform_tui::Modifiers {
+        use crossterm::event::KeyModifiers;
+        let mut modifiers = nsh_platform_tui::Modifiers::default();
+        modifiers.ctrl = mods.contains(KeyModifiers::CONTROL);
+        modifiers.alt = mods.contains(KeyModifiers::ALT);
+        modifiers.shift = mods.contains(KeyModifiers::SHIFT);
+        modifiers.cmd = mods.contains(KeyModifiers::SUPER);
+        modifiers
+    }
+
+    fn mouse_button(button: crossterm::event::MouseButton) -> nsh_platform_tui::MouseButton {
+        use crossterm::event::MouseButton;
+        match button {
+            MouseButton::Left => nsh_platform_tui::MouseButton::Left,
+            MouseButton::Middle => nsh_platform_tui::MouseButton::Middle,
+            MouseButton::Right => nsh_platform_tui::MouseButton::Right,
+        }
     }
 
     pub fn convert(event: crossterm::event::Event) -> RunEvent {
@@ -125,13 +148,38 @@ mod terminal {
             Event::FocusGained => RunEvent::Input(nsh_platform_tui::Input::Focus(true)),
             Event::FocusLost => RunEvent::Input(nsh_platform_tui::Input::Focus(false)),
             Event::Paste(text) => RunEvent::Input(nsh_platform_tui::Input::Paste(text)),
-            Event::Mouse(_) => RunEvent::Idle,
+            Event::Mouse(mouse) => {
+                let mut input = nsh_platform_tui::MouseInput::default();
+                input.column = mouse.column;
+                input.row = mouse.row;
+                input.modifiers = modifiers_of(mouse.modifiers);
+                input.kind = match mouse.kind {
+                    crossterm::event::MouseEventKind::Down(button) => {
+                        nsh_platform_tui::MouseKind::Down(mouse_button(button))
+                    }
+                    crossterm::event::MouseEventKind::Up(button) => {
+                        nsh_platform_tui::MouseKind::Up(mouse_button(button))
+                    }
+                    crossterm::event::MouseEventKind::Moved
+                    | crossterm::event::MouseEventKind::Drag(_) => nsh_platform_tui::MouseKind::Move,
+                    crossterm::event::MouseEventKind::ScrollUp => {
+                        nsh_platform_tui::MouseKind::Wheel { x: 0, y: -1 }
+                    }
+                    crossterm::event::MouseEventKind::ScrollDown => {
+                        nsh_platform_tui::MouseKind::Wheel { x: 0, y: 1 }
+                    }
+                    crossterm::event::MouseEventKind::ScrollLeft => {
+                        nsh_platform_tui::MouseKind::Wheel { x: -1, y: 0 }
+                    }
+                    crossterm::event::MouseEventKind::ScrollRight => {
+                        nsh_platform_tui::MouseKind::Wheel { x: 1, y: 0 }
+                    }
+                };
+                RunEvent::Input(nsh_platform_tui::Input::Mouse(input))
+            }
             Event::Key(key) => {
-                let mut modifiers = nsh_platform_tui::Modifiers::default();
-                modifiers.ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                modifiers.alt = key.modifiers.contains(KeyModifiers::ALT);
-                modifiers.shift = key.modifiers.contains(KeyModifiers::SHIFT);
-                modifiers.cmd = key.modifiers.contains(KeyModifiers::SUPER);
+                let mut modifiers = modifiers_of(key.modifiers);
+                let _ = KeyModifiers::NONE;
                 let name = match key.code {
                     KeyCode::Char(c) => c.to_string(),
                     KeyCode::Enter => "enter".into(),

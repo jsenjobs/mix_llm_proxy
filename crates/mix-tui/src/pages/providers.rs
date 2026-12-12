@@ -1,9 +1,84 @@
-//! Providers: live health and usage in the list, inline editing of name / base / key.
+//! Providers: clickable rows with health, usage and protocol badges; inline editing.
 
-use nsh_core::element::{input, Input};
+use nsh_core::element::input;
 use nsh_core::prelude::*;
 
-use crate::app::{EditorField, state};
+use crate::app::{BadgeTone, EditorField, badge, state};
+
+#[allow(clippy::too_many_arguments)]
+fn provider_row(
+    name: String,
+    base_url: String,
+    key_ok: bool,
+    protocols: String,
+    usage: String,
+    health: String,
+    tone: BadgeTone,
+    selected: bool,
+    index: usize,
+) -> impl IntoElement {
+    let ui = state();
+    let selection = ui.selected;
+    let page = ui.page;
+    view()
+        .flex_col()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .rounded(px(3.0))
+        .bg(move || {
+            if selected {
+                nsh_base::theme().card
+            } else {
+                nsh_base::theme().background
+            }
+        })
+        .border_1()
+        .border_color(move || {
+            if selected {
+                nsh_base::theme().primary
+            } else {
+                nsh_base::theme().border
+            }
+        })
+        .on_press(move || {
+            selection.update(|map| {
+                map.insert(page.get(), index);
+            });
+        })
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    text(name)
+                        .text_size(px(13.0))
+                        .text_color(move || nsh_base::theme().foreground),
+                )
+                .child(badge(
+                    if key_ok { "key" } else { "无 key" }.to_string(),
+                    if key_ok {
+                        BadgeTone::Muted
+                    } else {
+                        BadgeTone::Warn
+                    },
+                ))
+                .child(badge(protocols, BadgeTone::Muted))
+                .child(view().flex_1())
+                .child(badge(health, tone)),
+        )
+        .child(
+            text(base_url)
+                .text_size(px(11.0))
+                .text_color(move || nsh_base::theme().muted_foreground),
+        )
+        .child(
+            text(usage)
+                .text_size(px(11.0))
+                .text_color(move || nsh_base::theme().muted_foreground),
+        )
+}
 
 pub fn providers_page() -> impl IntoElement {
     let ui = state();
@@ -17,115 +92,168 @@ pub fn providers_page() -> impl IntoElement {
 
     view()
         .flex_col()
-        .gap_1()
+        .gap_2()
         .child(
-            text(move || {
-                let cache = probe_cache.get();
-                let health = health.get();
-                let rows: Vec<String> = draft.with(|d| {
-                    let index = selected
-                        .get()
-                        .get(&crate::app::Page::Providers)
-                        .copied()
-                        .unwrap_or(0);
-                    d.config
-                        .providers
-                        .iter()
-                        .enumerate()
-                        .map(|(i, (name, provider))| {
-                            let key_hint = if provider.api_key.is_empty() {
-                                "未设 key".to_string()
-                            } else {
-                                format!("key …{}", tail(&provider.api_key, 4))
-                            };
-                            let protocols = cache
-                                .get(name)
-                                .map(|report| {
-                                    report
-                                        .protocols
-                                        .iter()
-                                        .map(|p| p.key())
-                                        .collect::<Vec<_>>()
-                                        .join(",")
-                                })
-                                .unwrap_or_else(|| "未探测".into());
-                            let usage = cache
-                                .get(name)
-                                .and_then(|report| report.usage.as_ref())
-                                .map(|usage| usage.lines.join(" · "))
-                                .unwrap_or_else(|| "无用量接口".into());
-                            let state_text =
-                                health.get(name).cloned().unwrap_or_else(|| "正常".into());
-                            let marker = if i == index { "›" } else { " " };
-                            format!(
-                                "{marker} {name}  [{protocols}]  {key_hint}\n    {}\n    状态 {state_text} · 用量 {usage}",
-                                provider.base_url
-                            )
-                        })
-                        .collect()
-                });
-                if rows.is_empty() {
-                    return "还没有供应商。按新增键添加，编辑键修改。".to_string();
-                }
-                rows.join("\n")
-            })
-            .text_size(px(13.0)),
-        )
-        .child(dynamic(move || match editor.get() {
-            Some(current) => {
-                let field_signals = [
-                    (EditorField::Name, "名称", current.name_value),
-                    (EditorField::BaseUrl, "Base URL", current.base_value),
-                    (EditorField::ApiKey, "API Key", current.key_value),
-                ];
-                let mut panel = view().flex_col().gap_1().child(
-                    text(format!("编辑 {}", current.name))
-                        .text_size(px(12.0))
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    text("供应商")
+                        .text_size(px(14.0))
+                        .text_color(nsh_base::theme().foreground),
+                )
+                .child(
+                    text(move || format!("{} 个", draft.with(|d| d.config.providers.len())))
+                        .text_size(px(11.0))
                         .text_color(nsh_base::theme().muted_foreground),
-                );
-                for (kind, label, value) in field_signals {
-                    panel = panel.child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                text(label.to_string())
-                                    .text_size(px(12.0))
-                                    .text_color(move || {
-                                        if editor_field.get() == kind {
-                                            nsh_base::theme().primary
-                                        } else {
-                                            nsh_base::theme().muted_foreground
-                                        }
-                                    }),
-                            )
-                            .child(
-                                input().flex_1().value(move || value.get()).on_change(
-                                    move |text: &str| value.set(text.to_owned()),
-                                ),
-                            ),
-                    );
-                }
-                panel
+                )
+                .child(view().flex_1())
+                .child(
+                    text("a 新增 · Enter 编辑 · r 探测 · d 删除")
+                        .text_size(px(11.0))
+                        .text_color(nsh_base::theme().muted_foreground),
+                ),
+        )
+        .child(dynamic(move || {
+            let cache = probe_cache.get();
+            let health_map = health.get();
+            let index = selected
+                .get()
+                .get(&crate::app::Page::Providers)
+                .copied()
+                .unwrap_or(0);
+            let providers: Vec<(String, mix_core::config::Provider)> = draft.with(|d| {
+                d.config
+                    .providers
+                    .iter()
+                    .map(|(name, provider)| (name.clone(), provider.clone()))
+                    .collect()
+            });
+            if providers.is_empty() {
+                return view()
                     .child(
-                        text("Tab 切换 · Enter 保存 · Esc 取消")
-                            .text_size(px(11.0))
+                        text("还没有供应商。按 a 新增，填入 base URL 与 API key。")
+                            .text_size(px(12.0))
                             .text_color(nsh_base::theme().muted_foreground),
                     )
-                    .into_element()
+                    .into_element();
             }
-            None => view().into_element(),
+            let mut list = view().flex_col().gap_1();
+            for (i, (name, provider)) in providers.into_iter().enumerate() {
+                let is_selected = i == index;
+                let key_ok = !provider.api_key.is_empty();
+                let health_text = health_map
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_else(|| "正常".into());
+                let tone = if health_text.contains("冷却") {
+                    BadgeTone::Warn
+                } else if health_text.contains("半开") {
+                    BadgeTone::Muted
+                } else {
+                    BadgeTone::Good
+                };
+                let protocols = cache
+                    .get(&name)
+                    .map(|report| {
+                        if report.protocols.is_empty() {
+                            "未探测".to_string()
+                        } else {
+                            report
+                                .protocols
+                                .iter()
+                                .map(|p| p.key())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        }
+                    })
+                    .unwrap_or_else(|| "未探测".into());
+                let usage = cache
+                    .get(&name)
+                    .and_then(|report| report.usage.as_ref())
+                    .map(|usage| usage.lines.join("  ·  "))
+                    .unwrap_or_else(|| match cache.get(&name) {
+                        Some(_) => "无用量接口".into(),
+                        None => "按 r 探测用量与协议".into(),
+                    });
+                list = list.child(provider_row(
+                    name,
+                    provider.base_url,
+                    key_ok,
+                    protocols,
+                    usage,
+                    health_text,
+                    tone,
+                    is_selected,
+                    i,
+                ));
+            }
+            list.into_element()
         }))
+        .child(editor_panel(editor, editor_field))
         .child(
             text(move || status.get())
-                .text_size(px(12.0))
+                .text_size(px(11.0))
                 .text_color(nsh_base::theme().muted_foreground),
         )
 }
 
-fn tail(text: &str, count: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let start = chars.len().saturating_sub(count);
-    chars[start..].iter().collect()
+fn editor_panel(editor: Signal<Option<crate::app::Editor>>, editor_field: Signal<EditorField>) -> impl IntoElement {
+    view().flex_col().child(dynamic(move || match editor.get() {
+        Some(current) => {
+            let rows = [
+                (EditorField::Name, "名称", current.name_value),
+                (EditorField::BaseUrl, "Base URL", current.base_value),
+                (EditorField::ApiKey, "API Key", current.key_value),
+            ];
+            let mut panel = view()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded(px(3.0))
+                .bg(nsh_base::theme().card)
+                .border_1()
+                .border_color(nsh_base::theme().border)
+                .child(
+                    text(format!("编辑 {}", current.name))
+                        .text_size(px(12.0))
+                        .text_color(nsh_base::theme().foreground),
+                );
+            for (kind, label, value) in rows {
+                panel = panel.child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            text(label.to_string())
+                                .text_size(px(12.0))
+                                .text_color(move || {
+                                    if editor_field.get() == kind {
+                                        nsh_base::theme().primary
+                                    } else {
+                                        nsh_base::theme().muted_foreground
+                                    }
+                                }),
+                        )
+                        .child(
+                            input()
+                                .flex_1()
+                                .auto_focus(move || editor_field.get() == kind)
+                                .value(move || value.get())
+                                .on_change(move |text: &str| value.set(text.to_owned())),
+                        ),
+                );
+            }
+            panel
+                .child(
+                    text("Tab 切换 · Enter 保存 · Esc 取消")
+                        .text_size(px(11.0))
+                        .text_color(nsh_base::theme().muted_foreground),
+                )
+                .into_element()
+        }
+        None => view().into_element(),
+    }))
 }

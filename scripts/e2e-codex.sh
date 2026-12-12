@@ -80,7 +80,23 @@ if [[ "$MODE" == "all-fail" ]]; then
   sed -i '' "s|http://127.0.0.1:$UPSTREAM_GOOD|http://127.0.0.1:$UPSTREAM_BAD|" "$CFG_DIR/config.toml"
 fi
 
-MIX_LLM_PROXY_HOME="$WORK/state" "$BIN" serve --config "$CFG_DIR/config.toml" >"$WORK/gateway.log" 2>&1 &
+# The gateway reads everything from its SQLite database; seed it with the
+# generated TOML through the same schema the app uses.
+mkdir -p "$WORK/state"
+python3 - "$WORK/state" "$CFG_DIR/config.toml" <<'SEED'
+import sqlite3, sys
+home, config = sys.argv[1], sys.argv[2]
+db = sqlite3.connect(home + "/mix-llm-proxy.db")
+db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)")
+db.execute(
+    "INSERT INTO settings (key, value, updated_at) VALUES ('config', ?, 0) "
+    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    (open(config).read(),),
+)
+db.commit()
+SEED
+
+MIX_LLM_PROXY_HOME="$WORK/state" "$BIN" serve >"$WORK/gateway.log" 2>&1 &
 GATEWAY_PID=$!
 for _ in $(seq 1 50); do
   if curl -s -o /dev/null "http://127.0.0.1:$GATEWAY_PORT/v1/models"; then break; fi
@@ -120,7 +136,7 @@ if [[ "$CODEX_STATUS" -ne 0 ]]; then
   exit 1
 fi
 
-python3 - "$WORK/state/logs.db" "$MODE" <<'PY'
+python3 - "$WORK/state/mix-llm-proxy.db" "$MODE" <<'PY'
 import sqlite3, sys
 db, mode = sys.argv[1], sys.argv[2]
 rows = sqlite3.connect(db).execute(

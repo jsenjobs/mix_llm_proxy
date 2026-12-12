@@ -196,8 +196,8 @@ fn provider_list_shows_health_and_usage() {
     let (mut view, _rx, mut terminal) = surface(dir.path());
     draw_until(&mut view, &mut terminal, "概览");
     press(&mut view, "pagedown");
-    let contents = squeeze(&draw_until(&mut view, &mut terminal, "状态正常"));
-    assert!(contents.contains("用量无用量接口") || contents.contains("用量"));
+    let contents = squeeze(&draw_until(&mut view, &mut terminal, "正常"));
+    assert!(contents.contains("探测用量与协议"));
 }
 
 #[test]
@@ -212,4 +212,173 @@ fn claude_agent_is_display_only() {
     assert!(contents.contains("claude"));
     // No file under a claude home was created by rendering.
     assert!(!dir.path().join(".claude").exists());
+}
+
+#[test]
+fn provider_name_field_accepts_typing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut view, _rx, mut terminal) = surface(dir.path());
+    draw_until(&mut view, &mut terminal, "概览");
+    press(&mut view, "pagedown"); // providers
+    press(&mut view, "enter"); // open editor
+    draw_until(&mut view, &mut terminal, "编辑commandcode");
+    // Type without clicking: the name field should already have focus,
+    // and keep it across keystrokes (each edit re-renders the panel).
+    for c in ["a", "b", "c"] {
+        press(&mut view, c);
+        for _ in 0..5 {
+            terminal.draw(|frame| view.render(frame, frame.area())).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let contents = squeeze(&draw_until(&mut view, &mut terminal, "abc"));
+    assert!(contents.contains("abc"), "{contents}");
+}
+
+#[test]
+fn editor_tab_switches_the_focused_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut view, _rx, mut terminal) = surface(dir.path());
+    draw_until(&mut view, &mut terminal, "概览");
+    press(&mut view, "pagedown");
+    press(&mut view, "enter");
+    draw_until(&mut view, &mut terminal, "编辑commandcode");
+    // Type into Name, Tab, then type into Base URL.
+    let settle = |view: &mut AppView, terminal: &mut Terminal<TestBackend>| {
+        for _ in 0..5 {
+            terminal.draw(|frame| view.render(frame, frame.area())).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    press(&mut view, "q");
+    settle(&mut view, &mut terminal);
+    // Tab: our handler moves the field; pass_through lets the platform move focus too.
+    press(&mut view, "tab");
+    settle(&mut view, &mut terminal);
+    press(&mut view, "z");
+    settle(&mut view, &mut terminal);
+    let contents = squeeze(&draw_until(&mut view, &mut terminal, "q"));
+    assert!(contents.contains("commandcodeq"), "{contents}");
+    assert!(contents.contains("provider/v1z"), "{contents}");
+}
+
+#[test]
+fn editor_enter_commits_the_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut view, _rx, mut terminal) = surface(dir.path());
+    draw_until(&mut view, &mut terminal, "概览");
+    press(&mut view, "pagedown");
+    press(&mut view, "enter");
+    draw_until(&mut view, &mut terminal, "编辑commandcode");
+    let settle = |view: &mut AppView, terminal: &mut Terminal<TestBackend>| {
+        for _ in 0..5 {
+            terminal.draw(|frame| view.render(frame, frame.area())).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    press(&mut view, "enter");
+    settle(&mut view, &mut terminal);
+    // The editor is gone and the row shows the committed draft.
+    // Wide glyphs leave debris in the next Cell of the test buffer, so
+    // match on the ASCII parts of the status line instead.
+    let raw = draw_until(&mut view, &mut terminal, "commandcode");
+    let contents = squeeze(&raw);
+    assert!(!contents.contains("BaseURL"), "editor still open: {contents}");
+    assert!(contents.contains("按保存键写入配置"), "{contents}");
+}
+
+fn click(view: &mut AppView, terminal: &mut Terminal<TestBackend>, column: u16, row: u16) {
+    for kind in [nsh_platform_tui::MouseKind::Down(nsh_platform_tui::MouseButton::Left),
+                 nsh_platform_tui::MouseKind::Up(nsh_platform_tui::MouseButton::Left)] {
+        let mut mouse = nsh_platform_tui::MouseInput::default();
+        mouse.kind = kind;
+        mouse.column = column;
+        mouse.row = row;
+        view.handle(nsh_platform_tui::Input::Mouse(mouse));
+    }
+    for _ in 0..5 {
+        terminal.draw(|frame| view.render(frame, frame.area())).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn cells(terminal: &Terminal<TestBackend>) -> Vec<Vec<String>> {
+    let buffer = terminal.backend().buffer().clone();
+    (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| {
+                    buffer.content()[usize::from(y) * usize::from(buffer.area.width) + usize::from(x)]
+                        .symbol()
+                        .to_string()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn mouse_click_selects_a_provider_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut view, _rx, mut terminal) = surface(dir.path());
+    draw_until(&mut view, &mut terminal, "概览");
+    press(&mut view, "pagedown");
+    draw_until(&mut view, &mut terminal, "opendesign");
+    // Find the row drawing opendesign's base URL; click above it (its card).
+    let grid = cells(&terminal);
+    let mut row = None;
+    for (y, line) in grid.iter().enumerate() {
+        if line.iter().any(|cell| cell == "o") && squeeze(&line.concat()).contains("opendesign")
+            && !squeeze(&line.concat()).contains("https")
+        {
+            row = Some(y);
+            break;
+        }
+    }
+    let y = row.expect("opendesign row");
+    click(&mut view, &mut terminal, 10, y as u16);
+    // The click selected opendesign, so Enter opens its editor.
+    press(&mut view, "enter");
+    let contents = squeeze(&draw_until(&mut view, &mut terminal, "编辑opendesign"));
+    assert!(contents.contains("编辑opendesign"), "{contents}");
+}
+
+#[test]
+fn mouse_click_switches_tabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut view, _rx, mut terminal) = surface(dir.path());
+    draw_until(&mut view, &mut terminal, "概览");
+    let grid = cells(&terminal);
+    let mut tab_row = None;
+    for (y, line) in grid.iter().enumerate() {
+        let joined = squeeze(&line.concat());
+        if ["概览", "供应商", "映射模型", "Agent", "日志", "设置"]
+            .iter()
+            .all(|label| joined.contains(label))
+        {
+            tab_row = Some(y as u16);
+            break;
+        }
+    }
+    let row = tab_row.expect("tab row");
+    // The page body tells us which tab won; the Logs page's own empty state
+    // is "还没有请求".
+    let mut landed = false;
+    for column in (2u16..120).step_by(4) {
+        click(&mut view, &mut terminal, column, row);
+        terminal.draw(|frame| view.render(frame, frame.area())).unwrap();
+        let buffer = terminal.backend().buffer();
+        let contents: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        let page = squeeze(&contents);
+        if page.contains("还没有请求") || page.contains("实时") || page.contains("今日0·成功0·转移0·首字—") {
+            landed = true;
+            break;
+        }
+    }
+    assert!(landed, "clicking the tab strip never opened the Logs page");
+    // And the page switched without any key: the Logs header is showing
+    // (wide glyphs leave debris in the next Cell, so match ASCII text).
+    let buffer = terminal.backend().buffer();
+    let contents: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+    assert!(squeeze(&contents).contains("space"), "{contents}");
 }

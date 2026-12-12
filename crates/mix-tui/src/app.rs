@@ -187,7 +187,9 @@ pub fn App() -> impl IntoElement {
         .bg(nsh_base::theme().background)
         .text_color(nsh_base::theme().foreground)
         .child(header(page))
+        .child(divider())
         .child(tabs(page))
+        .child(divider())
         .child(
             view()
                 .flex_1()
@@ -202,23 +204,56 @@ pub fn App() -> impl IntoElement {
                     Page::Settings => crate::pages::settings::settings_page().into_element(),
                 })),
         )
+        .child(divider())
         .child(
             view()
-                .h(px(22.0))
+                .h(px(20.0))
                 .px_2()
                 .flex_row()
                 .items_center()
                 .bg(nsh_base::theme().muted)
-                .child(text(move || status.get()).text_size(px(12.0)))
+                .child(
+                    text(move || status.get())
+                        .text_size(px(12.0))
+                        .text_color(nsh_base::theme().muted_foreground),
+                )
                 .child(view().flex_1())
                 .child(
-                    text(move || {
-                        let config = keys_gateway.config.load();
-                        keys::hint(&config.keys)
-                    })
-                    .text_size(px(12.0)),
+                    text(move || keys::hint(&keys_gateway.config.load().keys))
+                        .text_size(px(12.0))
+                        .text_color(nsh_base::theme().muted_foreground),
                 ),
         )
+}
+
+/// A one-pixel rule between regions.
+fn divider() -> impl IntoElement {
+    view()
+        .h(px(1.0))
+        .flex_shrink_0()
+        .bg(nsh_base::theme().border)
+}
+
+/// A small colored state pill.
+pub fn badge(label: String, tone: BadgeTone) -> impl IntoElement {
+    let theme = nsh_base::theme();
+    let (background, foreground) = match tone {
+        BadgeTone::Good => (theme.primary, theme.primary_foreground),
+        BadgeTone::Warn => (theme.destructive, theme.background),
+        BadgeTone::Muted => (theme.muted, theme.muted_foreground),
+    };
+    view()
+        .px_2()
+        .rounded(px(3.0))
+        .bg(background)
+        .child(text(label).text_size(px(11.0)).text_color(foreground))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BadgeTone {
+    Good,
+    Warn,
+    Muted,
 }
 
 /// Bind the configured action table once per mount, and keep the running
@@ -245,6 +280,18 @@ fn install_keys() {
     bind("save", std::rc::Rc::new(move || crate::pages::save(&app)));
     let app = ui.clone();
     bind("item.edit", std::rc::Rc::new(move || crate::pages::edit_selected(&app)));
+    // Enter commits the open editor even while a field has the keyboard
+    // focus (a text input otherwise takes Return as its own submit).
+    let app = ui.clone();
+    on_key_with(
+        "enter",
+        nsh_core::element::KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            pass_through: true,
+            ..Default::default()
+        },
+        move |_| crate::pages::edit_selected(&app),
+    );
     let app = ui.clone();
     bind("item.add", std::rc::Rc::new(move || crate::pages::add_provider(&app)));
     let app = ui.clone();
@@ -256,6 +303,7 @@ fn install_keys() {
     on_key_with(
         "tab",
         nsh_core::element::KeyOptions {
+            when: nsh_core::keymap::When::Always,
             pass_through: true,
             ..Default::default()
         },
@@ -265,6 +313,7 @@ fn install_keys() {
     on_key_with(
         "escape",
         nsh_core::element::KeyOptions {
+            when: nsh_core::keymap::When::Always,
             pass_through: true,
             ..Default::default()
         },
@@ -410,10 +459,11 @@ fn header(page: Signal<Page>) -> impl IntoElement {
     let started = gateway.started_at;
     let header_gateway = gateway.clone();
     view()
-        .h(px(24.0))
+        .h(px(22.0))
         .px_2()
         .flex_row()
         .items_center()
+        .gap_2()
         .bg(nsh_base::theme().primary)
         .child(
             text("mix_llm_proxy")
@@ -439,19 +489,34 @@ fn header(page: Signal<Page>) -> impl IntoElement {
 }
 
 fn tabs(page: Signal<Page>) -> impl IntoElement {
-    let mut row = view().h(px(24.0)).px_2().flex_row().items_center();
+    let mut row = view()
+        .h(px(22.0))
+        .px_2()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .bg(nsh_base::theme().card);
     for (target, label) in PAGES {
         row = row.child(
             view()
                 .px_3()
-                .py_1()
-                .on_press(move || page.set(target))
+                .flex_row()
+                .items_center()
+                .rounded(px(3.0))
+                .bg(move || {
+                    if page.get() == target {
+                        nsh_base::theme().primary
+                    } else {
+                        nsh_base::theme().card
+                    }
+                })
+                        .on_press(move || page.set(target))
                 .child(
                     text(label.to_string())
-                        .text_size(px(13.0))
+                        .text_size(px(12.0))
                         .text_color(move || {
                             if page.get() == target {
-                                nsh_base::theme().primary
+                                nsh_base::theme().primary_foreground
                             } else {
                                 nsh_base::theme().muted_foreground
                             }
@@ -459,5 +524,9 @@ fn tabs(page: Signal<Page>) -> impl IntoElement {
                 ),
         );
     }
-    row
+    row.child(view().flex_1()).child(
+        text(move || format!("{}", PAGES.len()))
+            .text_size(px(11.0))
+            .text_color(nsh_base::theme().muted_foreground),
+    )
 }

@@ -29,6 +29,7 @@ pub struct Gateway {
     pub database: PathBuf,
     pub home: PathBuf,
     pub events: crossbeam_channel::Receiver<ServerEvent>,
+    pub events_tx: crossbeam_channel::Sender<ServerEvent>,
     pub started_at: Instant,
     pub running: Arc<AtomicBool>,
 }
@@ -53,13 +54,15 @@ impl Gateway {
         ));
         let scripts = Arc::new(arc_swap::ArcSwap::from_pointee(scripts));
         let (event_tx, events) = crossbeam_channel::unbounded();
+        let events_tx = event_tx.clone();
         let running = Arc::new(AtomicBool::new(true));
         let thread_shared = shared.clone();
         let thread_logs = logs.clone();
         let thread_circuits = circuits.clone();
         let thread_scripts = scripts.clone();
         let thread_running = running.clone();
-        let thread_database = database.clone();
+        let thread_events = events_tx.clone();
+
         std::thread::Builder::new()
             .name("mix-gateway".into())
             .spawn(move || {
@@ -80,7 +83,7 @@ impl Gateway {
                     let listen = thread_shared.load().server.listen.clone();
                     match mix_server::start(state, &listen).await {
                         Ok(handle) => {
-                            let _ = event_tx.send(ServerEvent::Listening(handle.addr));
+                            let _ = thread_events.send(ServerEvent::Listening(handle.addr));
                             // Settings are applied by the TUI's save action, which
                             // swaps the shared config in-process; the wait here only
                             // keeps the runtime alive for the listener.
@@ -91,7 +94,7 @@ impl Gateway {
                             let _ = handle.join.await;
                         }
                         Err(error) => {
-                            let _ = event_tx.send(ServerEvent::Error(error.to_string()));
+                            let _ = thread_events.send(ServerEvent::Error(error.to_string()));
                         }
                     }
                 });
@@ -101,6 +104,7 @@ impl Gateway {
             logs,
             circuits,
             scripts,
+            events_tx,
             database,
             home,
             events,
@@ -120,6 +124,18 @@ impl Gateway {
         self.scripts
             .store(Arc::new(scripts));
         Ok(())
+    }
+
+    /// Probe a provider in the background; the report arrives as a
+    /// `ProbeDone` event on the gateway's event stream.
+    pub fn probe_in_background(&self, provider: String) {
+        let config = (*self.config.load_full()).clone();
+        spawn_probe(
+            provider,
+            config,
+            self.home.clone(),
+            self.events_tx.clone(),
+        );
     }
 
     /// Read the probe cache out of the database.
