@@ -3,10 +3,11 @@
 use serde::{Deserialize, Serialize};
 
 /// A wire protocol. Routing never crosses protocols.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
     /// Anthropic Messages (`/v1/messages`).
+    #[default]
     Messages,
     /// OpenAI Responses (`/v1/responses`).
     Responses,
