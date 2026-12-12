@@ -265,7 +265,7 @@ async fn stream_passes_events_and_extracts_usage() {
             assert_eq!(attempts.len(), 1);
             return;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     panic!("stream log row with usage never appeared");
 }
@@ -305,7 +305,7 @@ async fn chat_stream_injects_include_usage() {
 #[tokio::test]
 async fn client_disconnect_cancels_upstream() {
     let p1 = start(vec![Reply::SseDelayed {
-        delay: std::time::Duration::from_millis(300),
+        delay: std::time::Duration::from_millis(100),
         chunks: (0..50)
             .map(|i| format!("event: content_block_delta\ndata: {{\"delta\":{{\"type\":\"text_delta\",\"text\":\"{i}\"}}}}\n\n"))
             .collect(),
@@ -321,7 +321,7 @@ async fn client_disconnect_cancels_upstream() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     drop(response); // disconnect mid-stream
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     // The server must still be serving.
     let (status, _, _) = harness
         .post("/v1/messages", json!({"model": "nope", "messages": []}))
@@ -378,7 +378,7 @@ async fn all_targets_open_returns_503_without_upstream_call() {
 
 #[tokio::test]
 async fn first_byte_timeout_fails_over() {
-    let slow = start(vec![Reply::Sleep { delay: std::time::Duration::from_secs(5) }]).await;
+    let slow = start(vec![Reply::Sleep { delay: std::time::Duration::from_millis(800) }]).await;
     let fast = start(vec![Reply::Sse {
         chunks: vec![
             "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n".into(),
@@ -393,7 +393,7 @@ async fn first_byte_timeout_fails_over() {
     let (status, body, _) = harness
         .post("/v1/messages", json!({"model": "m", "stream": true, "messages": []}))
         .await;
-    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert!(started.elapsed() < std::time::Duration::from_millis(700));
     assert!(status == StatusCode::OK, "got {status} {body}");
     assert!(body.contains("ok"), "got {body}");
     assert_eq!(*fast.hits.lock().unwrap(), 1);
