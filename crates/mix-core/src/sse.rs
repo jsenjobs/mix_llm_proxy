@@ -219,17 +219,38 @@ impl SseSplitter {
 
     /// Feed bytes; returns every complete event they closed.
     pub fn push(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
+        self.push_with_offsets(bytes)
+            .into_iter()
+            .map(|(event, _)| event)
+            .collect()
+    }
+
+    /// Like [`SseSplitter::push`], and for each event the offset in `bytes`
+    /// just past the event's terminating blank line (the caller's stream
+    /// position after that event), so bytes past a chosen event can be kept.
+    pub fn push_with_offsets(&mut self, bytes: &[u8]) -> Vec<(SseEvent, usize)> {
+        let base = self.buffer.len(); // offset of `bytes` inside the buffer
         self.buffer.extend_from_slice(bytes);
         let mut events = Vec::new();
-        loop {
-            let Some((end, delim_len)) = find_event_end(&self.buffer) else {
-                break;
-            };
-            let raw: Vec<u8> = self.buffer.drain(..end + delim_len).collect();
-            let text = String::from_utf8_lossy(&raw[..end]).to_string();
-            events.push(parse_event(&text));
+        let mut cursor = 0usize; // start of the next event in the buffer
+        while let Some(relative) = find_event_end(&self.buffer[cursor..]) {
+            let end = cursor + relative.0;
+            let delim = relative.1;
+            let raw = &self.buffer[cursor..end];
+            let text = String::from_utf8_lossy(raw).to_string();
+            events.push((parse_event(&text), end + delim));
+            cursor = end + delim;
         }
+        // Everything consumed has already been reported; keep the rest.
+        self.buffer.drain(..cursor);
+        // Offsets reported are relative to the buffer; map them to `bytes`.
         events
+            .into_iter()
+            .map(|(event, offset)| {
+                let in_bytes = offset as isize - base as isize;
+                (event, in_bytes.max(0) as usize)
+            })
+            .collect()
     }
 }
 

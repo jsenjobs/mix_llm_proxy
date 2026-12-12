@@ -140,6 +140,8 @@ struct StreamCommit {
     headers: HeaderMap,
     /// Events read before the commit point, still to be delivered.
     buffered: Vec<SseEvent>,
+    /// Raw bytes that arrived after the commit event in the same chunk.
+    trailing: Bytes,
     upstream: reqwest::Response,
     first_token_ms: Option<i64>,
 }
@@ -254,6 +256,7 @@ pub async fn execute(
                     status: commit_status,
                     headers: commit_headers,
                     buffered,
+                    trailing,
                     upstream,
                     first_token_ms,
                 } = *commit;
@@ -261,10 +264,10 @@ pub async fn execute(
                     status: commit_status,
                     headers: HeaderMap::new(),
                     buffered,
+                    trailing,
                     upstream,
                     first_token_ms,
                 };
-                let commit_headers = commit_headers;
                 state
                     .circuits
                     .lock()
@@ -555,6 +558,7 @@ async fn attempt_target(
     let mut upstream = response;
     let mut splitter = SseSplitter::new();
     let mut buffered: Vec<SseEvent> = Vec::new();
+    let mut trailing = Bytes::new();
     let mut first_token_ms: Option<i64> = None;
     let first_byte_deadline = Duration::from_millis(config.server.stream_first_byte_timeout_ms);
     loop {
@@ -577,13 +581,15 @@ async fn attempt_target(
             Ok(Ok(Some(chunk))) => chunk,
         };
         let mut committed = false;
-        for event in splitter.push(&chunk) {
+        for (event, consumed) in splitter.push_with_offsets(&chunk) {
+            let event = event;
             match sse::classify(protocol, event.event.as_deref(), &event.data) {
                 SseClass::Content => {
                     if first_token_ms.is_none() {
                         first_token_ms = Some(started.elapsed().as_millis() as i64);
                     }
                     buffered.push(event);
+                    trailing = chunk.slice(consumed..);
                     committed = true;
                     break;
                 }
@@ -628,6 +634,7 @@ async fn attempt_target(
         status,
         headers,
         buffered,
+        trailing,
         upstream,
         first_token_ms,
     })))
@@ -712,6 +719,7 @@ fn spawn_stream_pump(
     tokio::spawn(async move {
         let StreamCommit {
             buffered,
+            trailing,
             mut upstream,
             ..
         } = commit;
@@ -728,6 +736,9 @@ fn spawn_stream_pump(
                 error_message = Some("client disconnected".into());
                 break;
             }
+        }
+        if !trailing.is_empty() && tx.send(Ok(trailing.clone())).await.is_err() {
+            error_message = Some("client disconnected".into());
         }
         let mut splitter = SseSplitter::new();
         let idle = Duration::from_millis(idle_timeout_ms);
