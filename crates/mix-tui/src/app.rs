@@ -308,6 +308,46 @@ fn install_keys() {
         }
         health_ui.health.set(map);
     });
+    // Re-probe providers' usage on a slow timer (and when a window resets).
+    let usage_ui = ui.clone();
+    let usage_last = std::rc::Rc::new(std::cell::Cell::new(None::<std::time::Instant>));
+    set_interval(std::time::Duration::from_secs(30), move || {
+        let now = std::time::Instant::now();
+        let cache = usage_ui.probe_cache.get();
+        let due = match usage_last.get() {
+            None => true,
+            Some(last) => {
+                let any_reset_soon = cache.0.values().any(|report| {
+                    report.usage.as_ref().and_then(|u| u.resets_at_ms).is_some_and(|ms| {
+                        let now_ms = mix_server::forward::now_ms();
+                        ms > now_ms && ms - now_ms < 60_000
+                    })
+                });
+                any_reset_soon || now.duration_since(last) > std::time::Duration::from_secs(300)
+            }
+        };
+        if !due {
+            return;
+        }
+        usage_last.set(Some(now));
+        let config = usage_ui.gateway.config.load_full();
+        for name in config.providers.keys() {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            crate::state::spawn_usage_probe(name.clone(), (*config).clone(), tx);
+            let ui = usage_ui.clone();
+            set_interval(std::time::Duration::from_millis(200), move || {
+                if let Ok(crate::state::ServerEvent::ProbeDone { provider, report }) = rx.try_recv() {
+                    ui.probe_cache.update(|cache| {
+                        if let Some(existing) = cache.0.get_mut(&provider) {
+                            existing.usage = report.usage;
+                        } else {
+                            cache.0.insert(provider, report);
+                        }
+                    });
+                }
+            });
+        }
+    });
     // Drain gateway events into the UI twice a second.
     let drained = ui.clone();
     set_interval(std::time::Duration::from_millis(200), move || {

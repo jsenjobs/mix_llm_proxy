@@ -159,6 +159,33 @@ pub fn load_probe_cache(home: &std::path::Path) -> ProbeCache {
     ProbeCache::load(&probe_cache_path(home))
 }
 
+/// Refresh only a provider's usage reading, leaving its protocol/model data alone.
+pub fn spawn_usage_probe(
+    provider: String,
+    config: Config,
+    tx: crossbeam_channel::Sender<ServerEvent>,
+) {
+    std::thread::Builder::new()
+        .name("mix-usage".into())
+        .spawn(move || {
+            let Some(entry) = config.providers.get(&provider) else {
+                return;
+            };
+            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime,
+                Err(_) => return,
+            };
+            runtime.block_on(async {
+                let client = reqwest::Client::new();
+                let usage = mix_core::probe::probe_usage(entry, &client).await;
+                let mut report = ProbeReport::default();
+                report.usage = usage;
+                let _ = tx.send(ServerEvent::ProbeDone { provider, report });
+            });
+        })
+        .ok();
+}
+
 /// Refresh a provider's capabilities in the background.
 pub fn spawn_probe(
     provider: String,
