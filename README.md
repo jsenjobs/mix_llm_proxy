@@ -26,13 +26,23 @@ cargo build --release
 ```bash
 mix-llm-proxy                 # 打开 TUI（同时启动网关）
 mix-llm-proxy serve           # 只跑网关，无界面
-mix-llm-proxy config-path     # 打印配置路径
-mix-llm-proxy probe opendesign  # 探测某个供应商支持哪些协议与模型
+mix-llm-proxy db-path         # 打印数据库路径
+mix-llm-proxy probe opendesign  # 探测某个供应商支持哪些协议、模型与用量
 ```
 
-配置在 `~/.mix_llm_proxy/config.toml`（`MIX_LLM_PROXY_HOME` 可覆盖），日志在 `~/.mix_llm_proxy/logs.db`。默认监听 `127.0.0.1:15722`。
+**没有配置文件。** 设置、请求日志、探测缓存全部存在**一个 SQLite 数据库**里：
 
-## 配置示例
+- macOS / Linux：`$XDG_DATA_HOME/mix-llm-proxy/mix-llm-proxy.db`，默认 `~/.local/share/mix-llm-proxy/mix-llm-proxy.db`
+- Windows：`%LOCALAPPDATA%\mix-llm-proxy\mix-llm-proxy.db`
+- `MIX_LLM_PROXY_HOME` 可覆盖数据目录（测试与便携安装）
+
+默认监听 `127.0.0.1:15722`。表：`settings`（配置）、`requests`、`attempts`、`probe_cache`。
+
+## 配置
+
+配置在 TUI 里编辑（供应商页、映射模型页、Agent 页、设置页），保存即写入数据库的 `settings` 表并热切换，无需重启。
+
+数据库里的配置就是以下 TOML 结构（`SELECT value FROM settings WHERE key='config'`）：
 
 ```toml
 [server]

@@ -1,6 +1,7 @@
 //! mix-llm-proxy: one gateway process, TUI by default, `serve` for headless.
-
-use std::path::PathBuf;
+//!
+//! There is no configuration file: everything (settings, logs, probe cache)
+//! lives in one SQLite database under the platform's app-data directory.
 
 use clap::{Parser, Subcommand};
 
@@ -13,31 +14,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Open the terminal UI (default).
-    Tui {
-        #[arg(long)]
-        config: Option<PathBuf>,
-    },
+    /// Open the terminal UI and the gateway (default).
+    Tui,
     /// Run the gateway without the UI.
     Serve {
-        #[arg(long)]
-        config: Option<PathBuf>,
-        /// Override the configured listen address.
+        /// Override the configured listen port.
         #[arg(long)]
         port: Option<u16>,
     },
-    /// Print the config path this build uses.
-    ConfigPath,
+    /// Print where the database lives.
+    DbPath,
     /// Probe one provider and print what it serves.
-    Probe {
-        provider: String,
-        #[arg(long)]
-        config: Option<PathBuf>,
-    },
-}
-
-fn config_path(explicit: Option<PathBuf>) -> PathBuf {
-    explicit.unwrap_or_else(mix_core::config::Config::default_path)
+    Probe { provider: String },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -49,41 +37,46 @@ fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
-    match cli.command.unwrap_or(Command::Tui { config: None }) {
-        Command::Tui { config } => mix_tui::run(config_path(config)),
-        Command::Serve { config, port } => serve(config_path(config), port),
-        Command::ConfigPath => {
-            println!("{}", mix_core::config::Config::default_path().display());
+    match cli.command.unwrap_or(Command::Tui) {
+        Command::Tui => mix_tui::run(),
+        Command::Serve { port } => serve(port),
+        Command::DbPath => {
+            println!("{}", mix_core::config::Config::database_path().display());
             Ok(())
         }
-        Command::Probe { provider, config } => probe(config_path(config), provider),
+        Command::Probe { provider } => probe(provider),
     }
 }
 
-fn load_or_seed(path: &std::path::Path) -> anyhow::Result<mix_core::config::Config> {
-    if path.exists() {
-        return Ok(mix_core::config::Config::load(path)?);
-    }
-    anyhow::bail!(
-        "config {} does not exist; create it first (mix-llm-proxy config-path)",
-        path.display()
-    )
+/// Open the database and read the current settings.
+fn load() -> anyhow::Result<(mix_core::config::Config, rusqlite::Connection)> {
+    let home = mix_core::config::Config::home();
+    std::fs::create_dir_all(&home)?;
+    let connection = rusqlite::Connection::open(mix_core::config::Config::database_path())?;
+    mix_core::config::init_settings(&connection)?;
+    let config = mix_core::config::Config::load_db(&connection)?;
+    Ok((config, connection))
 }
 
-fn serve(path: PathBuf, port_override: Option<u16>) -> anyhow::Result<()> {
-    let config = load_or_seed(&path)?;
-    let mut listen = config.server.listen.clone();
+fn serve(port_override: Option<u16>) -> anyhow::Result<()> {
+    let (mut config, _connection) = load()?;
     if let Some(port) = port_override {
-        let host = listen.rsplit_once(':').map(|(h, _)| h).unwrap_or("127.0.0.1");
-        listen = format!("{host}:{port}");
+        let host = config
+            .server
+            .listen
+            .rsplit_once(':')
+            .map(|(host, _)| host.to_string())
+            .unwrap_or_else(|| "127.0.0.1".into());
+        config.server.listen = format!("{host}:{port}");
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async move {
-        let logs = mix_core::logstore::LogStore::open(&mix_core::config::Config::home().join("logs.db"))?;
+        let database = mix_core::config::Config::database_path();
+        let logs = mix_core::logstore::LogStore::open(&database)?;
         if config.server.log_retention_days > 0 {
-            let cutoff = mix_server::forward::now_ms()
+            let cutoff = mix_core::logstore::now_ms()
                 - (config.server.log_retention_days as i64) * 24 * 3600 * 1000;
             let _ = logs.prune(cutoff);
         }
@@ -93,8 +86,8 @@ fn serve(path: PathBuf, port_override: Option<u16>) -> anyhow::Result<()> {
             std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(config));
         let state = mix_server::AppState::new(shared, logs);
         state.scripts.store(std::sync::Arc::new(scripts));
+        let listen = state.config.load().server.listen.clone();
         let handle = mix_server::start(state, &listen).await?;
-        tracing::info!("listening on http://{}", handle.addr);
         println!("listening on http://{}", handle.addr);
         tokio::signal::ctrl_c().await?;
         let _ = handle.shutdown.send(());
@@ -103,10 +96,10 @@ fn serve(path: PathBuf, port_override: Option<u16>) -> anyhow::Result<()> {
     })
 }
 
-fn probe(path: PathBuf, provider: String) -> anyhow::Result<()> {
-    let config = load_or_seed(&path)?;
+fn probe(provider: String) -> anyhow::Result<()> {
+    let (config, connection) = load()?;
     let Some(entry) = config.providers.get(&provider) else {
-        anyhow::bail!("provider `{provider}` is not in {}", path.display());
+        anyhow::bail!("provider `{provider}` is not configured");
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -126,8 +119,15 @@ fn probe(path: PathBuf, provider: String) -> anyhow::Result<()> {
                 None => println!("  {}", model.id),
             }
         }
+        match &report.usage {
+            Some(usage) => println!("usage: {}", usage.lines.join(" · ")),
+            None => println!("usage: (provider has no usage endpoint)"),
+        }
         if let Some(error) = &report.models_error {
             println!("models error: {error}");
+        }
+        if let Ok(text) = serde_json::to_string(&report) {
+            let _ = mix_core::logstore::save_probe_entry(&connection, &provider, &text);
         }
     });
     Ok(())

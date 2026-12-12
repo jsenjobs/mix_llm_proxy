@@ -24,7 +24,9 @@ pub struct Gateway {
     pub config: SharedConfig,
     pub logs: Arc<LogStore>,
     pub circuits: mix_server::forward::SharedCircuits,
-    pub config_path: PathBuf,
+    scripts: mix_server::forward::SharedScripts,
+    /// The single database (settings, logs, probe cache).
+    pub database: PathBuf,
     pub home: PathBuf,
     pub events: crossbeam_channel::Receiver<ServerEvent>,
     pub started_at: Instant,
@@ -33,10 +35,11 @@ pub struct Gateway {
 
 impl Gateway {
     /// Start the gateway on a background thread with its own tokio runtime.
-    pub fn start(config_path: PathBuf, initial: Config) -> anyhow::Result<Gateway> {
+    pub fn start(initial: Config) -> anyhow::Result<Gateway> {
         let home = Config::home();
         std::fs::create_dir_all(&home)?;
-        let logs = Arc::new(LogStore::open(&home.join("logs.db"))?);
+        let database = Config::database_path();
+        let logs = Arc::new(LogStore::open(&database)?);
         if initial.server.log_retention_days > 0 {
             let cutoff = mix_server::forward::now_ms()
                 - (initial.server.log_retention_days as i64) * 24 * 3600 * 1000;
@@ -54,9 +57,9 @@ impl Gateway {
         let thread_shared = shared.clone();
         let thread_logs = logs.clone();
         let thread_circuits = circuits.clone();
-        let thread_scripts = scripts;
+        let thread_scripts = scripts.clone();
         let thread_running = running.clone();
-        let thread_path = config_path.clone();
+        let thread_database = database.clone();
         std::thread::Builder::new()
             .name("mix-gateway".into())
             .spawn(move || {
@@ -78,24 +81,11 @@ impl Gateway {
                     match mix_server::start(state, &listen).await {
                         Ok(handle) => {
                             let _ = event_tx.send(ServerEvent::Listening(handle.addr));
-                            // Reload the config whenever the file changes on disk.
-                            let mut last_write = mtime(&thread_path);
-                            loop {
-                                tokio::time::sleep(Duration::from_millis(500)).await;
-                                if !thread_running.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                let current = mtime(&thread_path);
-                                if current.is_some() && current != last_write {
-                                    last_write = current;
-                                    if mix_core::config::reload_shared(&thread_shared, &thread_path).is_ok()
-                                        && let Ok(config) = Config::load(&thread_path)
-                                        && let Ok(scripts) = Scripts::compile(&config)
-                                    {
-                                        thread_scripts.store(Arc::new(scripts));
-                                        let _ = event_tx.send(ServerEvent::ConfigReloaded);
-                                    }
-                                }
+                            // Settings are applied by the TUI's save action, which
+                            // swaps the shared config in-process; the wait here only
+                            // keeps the runtime alive for the listener.
+                            while thread_running.load(Ordering::Relaxed) {
+                                tokio::time::sleep(Duration::from_millis(250)).await;
                             }
                             let _ = handle.shutdown.send(());
                             let _ = handle.join.await;
@@ -110,7 +100,8 @@ impl Gateway {
             config: shared,
             logs,
             circuits,
-            config_path,
+            scripts,
+            database,
             home,
             events,
             started_at: Instant::now(),
@@ -118,13 +109,32 @@ impl Gateway {
         })
     }
 
-    /// Save a validated config, swap it in and recompile scripts.
+    /// Save a validated config into the database, swap it in and compile scripts.
     pub fn save(&self, config: &Config) -> Result<(), mix_core::config::ConfigError> {
         let scripts = Scripts::compile(config)
             .map_err(mix_core::config::ConfigError::Validation)?;
-        config.save(&self.config_path)?;
+        let connection = rusqlite::Connection::open(&self.database)?;
+        mix_core::config::init_settings(&connection)?;
+        config.save_db(&connection)?;
         self.config.store(Arc::new(config.clone()));
+        self.scripts
+            .store(Arc::new(scripts));
         Ok(())
+    }
+
+    /// Read the probe cache out of the database.
+    pub fn probe_cache(&self) -> ProbeCache {
+        match rusqlite::Connection::open(&self.database) {
+            Ok(connection) => ProbeCache::load(&connection),
+            Err(_) => ProbeCache::default(),
+        }
+    }
+
+    /// Persist one provider's probe report.
+    pub fn store_probe(&self, provider: &str, cache: &ProbeCache) {
+        if let Ok(connection) = rusqlite::Connection::open(&self.database) {
+            cache.store(&connection, provider);
+        }
     }
 
     /// Ask the gateway thread to stop.
@@ -146,17 +156,8 @@ impl LogStoreClone for LogStore {
     }
 }
 
-fn mtime(path: &std::path::Path) -> Option<std::time::SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
-}
-
-/// The probe cache lives beside the config and is disposable.
-pub fn probe_cache_path(home: &std::path::Path) -> PathBuf {
-    home.join("capabilities.json")
-}
-
-pub fn load_probe_cache(home: &std::path::Path) -> ProbeCache {
-    ProbeCache::load(&probe_cache_path(home))
+pub fn load_probe_cache(gateway: &Gateway) -> ProbeCache {
+    gateway.probe_cache()
 }
 
 /// Refresh only a provider's usage reading, leaving its protocol/model data alone.
@@ -190,7 +191,7 @@ pub fn spawn_usage_probe(
 pub fn spawn_probe(
     provider: String,
     config: Config,
-    home: PathBuf,
+    _home: PathBuf,
     tx: crossbeam_channel::Sender<ServerEvent>,
 ) {
     std::thread::Builder::new()
@@ -206,9 +207,12 @@ pub fn spawn_probe(
             runtime.block_on(async {
                 let client = reqwest::Client::new();
                 let report = mix_core::probe::probe_provider(entry, &client).await;
-                let mut cache = load_probe_cache(&home);
-                cache.0.insert(provider.clone(), report.clone());
-                cache.save(&probe_cache_path(&home));
+                let database = Config::database_path();
+                if let Ok(connection) = rusqlite::Connection::open(&database)
+                    && let Ok(text) = serde_json::to_string(&report)
+                {
+                    let _ = mix_core::logstore::save_probe_entry(&connection, &provider, &text);
+                }
                 let _ = tx.send(ServerEvent::ProbeDone { provider, report });
             });
         })

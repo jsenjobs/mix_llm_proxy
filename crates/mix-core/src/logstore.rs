@@ -403,8 +403,46 @@ fn init_schema(connection: &Connection) -> rusqlite::Result<()> {
             first_token_ms INTEGER,
             duration_ms INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (request_id, attempt)
+        );
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS probe_cache (
+            provider TEXT PRIMARY KEY,
+            report TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
         );",
     )
+}
+
+/// The probe cache lives beside the logs in the same database.
+pub fn load_probe_cache(connection: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut statement = connection.prepare("SELECT provider, report FROM probe_cache")?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.collect()
+}
+
+pub fn save_probe_entry(
+    connection: &rusqlite::Connection,
+    provider: &str,
+    report: &str,
+) -> rusqlite::Result<()> {
+    connection.execute(
+        "INSERT INTO probe_cache (provider, report, updated_at) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(provider) DO UPDATE SET report = excluded.report, updated_at = excluded.updated_at",
+        rusqlite::params![provider, report, now_ms()],
+    )?;
+    Ok(())
+}
+
+/// Unix milliseconds (shared by the config and log layers).
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

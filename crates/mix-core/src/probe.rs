@@ -1,7 +1,6 @@
 //! Provider capability probing: which protocols it serves and which models it offers.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -139,24 +138,34 @@ fn parse_iso_ms(text: &str) -> Option<i64> {
     Some((days * 86_400 + hour * 3_600 + minute * 60 + second) * 1000 + millis)
 }
 
-/// A reusable, disposable cache of probe reports (`capabilities.json`).
+/// A reusable, disposable cache of probe reports (stored in the database).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeCache(pub BTreeMap<String, ProbeReport>);
 
 impl ProbeCache {
-    pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+    /// Read every cached report out of the database.
+    pub fn load(connection: &rusqlite::Connection) -> Self {
+        let mut cache = ProbeCache::default();
+        if let Ok(entries) = crate::logstore::load_probe_cache(connection) {
+            for (provider, text) in entries {
+                if let Ok(report) = serde_json::from_str(&text) {
+                    cache.0.insert(provider, report);
+                }
+            }
+        }
+        cache
     }
 
-    pub fn save(&self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, text);
+    /// Write one provider's report (called after each successful probe).
+    pub fn store(
+        &self,
+        connection: &rusqlite::Connection,
+        provider: &str,
+    ) {
+        if let Some(report) = self.0.get(provider)
+            && let Ok(text) = serde_json::to_string(report)
+        {
+            let _ = crate::logstore::save_probe_entry(connection, provider, &text);
         }
     }
 

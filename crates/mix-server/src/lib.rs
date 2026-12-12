@@ -201,17 +201,15 @@ pub async fn start(state: AppState, listen: &str) -> std::io::Result<ServerHandl
     })
 }
 
-/// Persist a validated config and swap it into the running server.
+/// Compile scripts for a validated config and swap both into the server.
 pub fn apply_config(
     state: &AppState,
     config: mix_core::config::Config,
-    path: &std::path::Path,
 ) -> Result<(), mix_core::config::ConfigError> {
     let scripts = match Scripts::compile(&config) {
         Ok(scripts) => scripts,
         Err(errors) => return Err(mix_core::config::ConfigError::Validation(errors)),
     };
-    config.save(path)?;
     state.scripts.store(Arc::new(scripts));
     state.config.store(Arc::new(config));
     Ok(())

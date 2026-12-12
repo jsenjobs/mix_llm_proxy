@@ -42,8 +42,8 @@ pub struct Ui {
     pub logs_paused: Signal<bool>,
     /// Which protocol column is active on the mapped-models page.
     pub protocol_tab: Signal<mix_core::protocol::Protocol>,
-    /// Set by the quit action.
-    pub quit: Signal<bool>,
+    /// Set by the quit action; read by the host loop.
+    pub quit_flag: QuitFlag,
     /// Per-provider health line ("正常" / "冷却中 · 12s" / "半开探测").
     pub health: Signal<std::collections::BTreeMap<String, String>>,
     /// The open inline editor, if any.
@@ -89,10 +89,24 @@ impl Default for ConfigDraft {
 }
 
 static INSTALLED: std::sync::Mutex<Option<Arc<Gateway>>> = std::sync::Mutex::new(None);
+static QUIT_FLAG: std::sync::Mutex<Option<QuitFlag>> = std::sync::Mutex::new(None);
 
 /// Hand the gateway to the component tree; `run` calls this before loading.
-pub fn install(gateway: Arc<Gateway>) {
+pub fn install(gateway: Arc<Gateway>, quit: QuitFlag) {
     *INSTALLED.lock().unwrap() = Some(gateway);
+    *QUIT_FLAG.lock().unwrap() = Some(quit);
+}
+
+fn quit_flag() -> QuitFlag {
+    QUIT_FLAG
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))
+}
+
+fn gatey_probe_cache(gateway: &Arc<Gateway>) -> mix_core::probe::ProbeCache {
+    gateway.probe_cache()
 }
 
 fn gateway() -> Arc<Gateway> {
@@ -107,15 +121,9 @@ thread_local! {
     static UI: OnceLock<std::rc::Rc<Ui>> = const { OnceLock::new() };
 }
 
-/// The quit signal, created before the app mounts so the host loop can read it.
-thread_local! {
-    static QUIT: OnceLock<Signal<bool>> = const { OnceLock::new() };
-}
-
-/// The quit signal of the UI, which the terminal loop polls.
-pub fn quit_signal() -> Signal<bool> {
-    QUIT.with(|slot| *slot.get_or_init(|| signal(false)))
-}
+/// The quit flag the UI sets and the host loop polls (plain atomics, so it
+/// is safe on the host thread; nsh signals are engine-thread only).
+pub type QuitFlag = std::sync::Arc<std::sync::atomic::AtomicBool>;
 
 /// The UI signals, created on first access inside the engine.
 pub fn state() -> std::rc::Rc<Ui> {
@@ -128,7 +136,7 @@ pub fn state() -> std::rc::Rc<Ui> {
                 dirty: false,
                 chain_cursor: Default::default(),
             };
-            let probe_cache = crate::state::load_probe_cache(&gateway.home);
+            let probe_cache = gatey_probe_cache(&gateway);
             std::rc::Rc::new(Ui {
                 page: signal(Page::Overview),
                 draft: signal(draft),
@@ -139,7 +147,7 @@ pub fn state() -> std::rc::Rc<Ui> {
                 log_filter: signal(mix_core::logstore::LogFilter::default()),
                 logs_paused: signal(false),
                 protocol_tab: signal(mix_core::protocol::Protocol::Responses),
-                quit: quit_signal(),
+                quit_flag: quit_flag(),
                 health: signal(Default::default()),
                 editor: signal(None),
                 editor_field: signal(EditorField::Name),
@@ -275,7 +283,10 @@ fn install_keys() {
         crate::pages::takeover_action(&app, crate::pages::selected_agent(&app), false)
     }));
     let app = ui.clone();
-    bind("quit", std::rc::Rc::new(move || app.quit.set(true)));
+    bind("quit", std::rc::Rc::new(move || {
+        app.quit_flag
+            .store(true, std::sync::atomic::Ordering::Relaxed)
+    }));
     // Refresh takeover status on first mount.
     crate::pages::refresh_takeover(&ui);
     // Provider health from the circuit breaker, refreshed continuously.
@@ -341,9 +352,11 @@ fn install_keys() {
                         if let Some(existing) = cache.0.get_mut(&provider) {
                             existing.usage = report.usage;
                         } else {
-                            cache.0.insert(provider, report);
+                            cache.0.insert(provider.clone(), report);
                         }
                     });
+                    let snapshot = ui.probe_cache.get();
+                    ui.gateway.store_probe(&provider, &snapshot);
                 }
             });
         }
@@ -370,6 +383,8 @@ fn install_keys() {
                     drained.probe_cache.update(|cache| {
                         cache.0.insert(provider.clone(), report.clone());
                     });
+                    let snapshot = drained.probe_cache.get();
+                    drained.gateway.store_probe(&provider, &snapshot);
                     drained.status.set(format!(
                         "{provider}: {} 个模型",
                         report.models.len()
@@ -377,7 +392,6 @@ fn install_keys() {
                 }
             }
         }
-        let _ = drained.quit.get();
     });
 }
 

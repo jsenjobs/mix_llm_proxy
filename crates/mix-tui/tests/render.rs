@@ -58,11 +58,20 @@ fn config() -> mix_core::config::Config {
 
 /// Boot the UI on a headless surface; the gateway listens on an ephemeral port.
 fn surface(dir: &std::path::Path) -> (AppView, crossbeam_channel::Receiver<()>, Terminal<TestBackend>) {
-    let config_path = dir.join("config.toml");
+    // Each test gets its own data directory, so its database is isolated.
+    unsafe { std::env::set_var("MIX_LLM_PROXY_HOME", dir.join("data")) };
     let initial = config();
-    initial.save(&config_path).unwrap();
-    let gateway = mix_tui::state::Gateway::start(config_path, initial).unwrap();
-    mix_tui::app::install(Arc::new(gateway));
+    let home = mix_core::config::Config::home();
+    std::fs::create_dir_all(&home).unwrap();
+    let connection = rusqlite::Connection::open(mix_core::config::Config::database_path()).unwrap();
+    mix_core::config::init_settings(&connection).unwrap();
+    initial.save_db(&connection).unwrap();
+    drop(connection);
+    let gateway = mix_tui::state::Gateway::start(initial).unwrap();
+    mix_tui::app::install(
+        Arc::new(gateway),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
     let (tx, rx) = crossbeam_channel::unbounded();
     let mut options = AppOptions::default();
     options.wake = Some(Arc::new(move || {

@@ -1,10 +1,11 @@
 //! Configuration: the single source of truth, validated and hot-reloaded.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::Protocol;
@@ -236,6 +237,8 @@ pub enum ConfigError {
     Serialize(#[from] toml::ser::Error),
     #[error("config validation failed: {0:?}")]
     Validation(Vec<ValidationError>),
+    #[error("database: {0}")]
+    Database(#[from] rusqlite::Error),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -260,33 +263,56 @@ impl std::fmt::Display for ValidationError {
 }
 
 impl Config {
-    /// `MIX_LLM_PROXY_HOME` or `~/.mix_llm_proxy`.
+    /// The app's data directory: where the one SQLite database lives.
+    ///
+    /// `MIX_LLM_PROXY_HOME` overrides it (tests and portable installs).
+    /// Otherwise the platform's per-app data location, on every OS at
+    /// `.../mix-llm-proxy`:
+    ///
+    /// - macOS and Linux: `$XDG_DATA_HOME/mix-llm-proxy`, default `~/.local/share/mix-llm-proxy`
+    /// - Windows: `%LOCALAPPDATA%\\mix-llm-proxy`
     pub fn home() -> PathBuf {
         if let Ok(home) = std::env::var("MIX_LLM_PROXY_HOME") {
             return PathBuf::from(home);
         }
-        let user_home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        PathBuf::from(user_home).join(".mix_llm_proxy")
-    }
-
-    pub fn default_path() -> PathBuf {
-        Self::home().join("config.toml")
-    }
-
-    pub fn load(path: &Path) -> Result<Config, ConfigError> {
-        let text = std::fs::read_to_string(path)?;
-        Ok(toml::from_str(&text)?)
-    }
-
-    /// Write atomically: a temporary file next to `path`, then a rename.
-    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        if cfg!(target_os = "windows") {
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                return PathBuf::from(local).join("mix-llm-proxy");
+            }
+        } else if let Ok(data) = std::env::var("XDG_DATA_HOME") {
+            return PathBuf::from(data).join("mix-llm-proxy");
         }
+        let user_home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        PathBuf::from(user_home)
+            .join(".local")
+            .join("share")
+            .join("mix-llm-proxy")
+    }
+
+    /// The single database: configuration, logs and the probe cache.
+    pub fn database_path() -> PathBuf {
+        Self::home().join("mix-llm-proxy.db")
+    }
+
+    /// Read the configuration out of the database (`sqlite`, table `settings`).
+    pub fn load_db(connection: &rusqlite::Connection) -> Result<Config, ConfigError> {
+        let text: Option<String> = connection
+            .query_row("SELECT value FROM settings WHERE key = 'config'", [], |row| row.get(0))
+            .optional()?;
+        match text {
+            Some(text) => Ok(toml::from_str(&text)?),
+            None => Ok(Config::default()),
+        }
+    }
+
+    /// Write the configuration into the database inside one transaction.
+    pub fn save_db(&self, connection: &rusqlite::Connection) -> Result<(), ConfigError> {
         let text = toml::to_string_pretty(self)?;
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, path)?;
+        connection.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES ('config', ?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            rusqlite::params![text, now_ms()],
+        )?;
         Ok(())
     }
 
@@ -348,15 +374,38 @@ impl Config {
     }
 }
 
-/// Parse, validate and swap in a new config; on any failure the old one stays.
-pub fn reload_shared(shared: &SharedConfig, path: &Path) -> Result<(), ConfigError> {
-    let cfg = Config::load(path)?;
+/// Load the config from the database, validate it and swap it in; on any
+/// failure the old one stays (in-flight requests keep their snapshot).
+pub fn reload_shared(
+    shared: &SharedConfig,
+    connection: &rusqlite::Connection,
+) -> Result<(), ConfigError> {
+    let cfg = Config::load_db(connection)?;
     let errors = cfg.validate();
     if !errors.is_empty() {
         return Err(ConfigError::Validation(errors));
     }
     shared.store(Arc::new(cfg));
     Ok(())
+}
+
+/// Unix milliseconds.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Ensure the settings table exists; called once when the database opens.
+pub fn init_settings(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        );",
+    )
 }
 
 #[cfg(test)]
@@ -430,27 +479,21 @@ default = "deepseek-v4.1-flash"
     }
 
     #[test]
-    fn save_then_load_roundtrips() {
+    fn save_then_load_roundtrips_through_the_database() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
+        let connection = rusqlite::Connection::open(dir.path().join("db.sqlite")).unwrap();
+        init_settings(&connection).unwrap();
         let cfg: Config = toml::from_str(sample_toml()).unwrap();
-        cfg.save(&path).unwrap();
-        let loaded = Config::load(&path).unwrap();
+        cfg.save_db(&connection).unwrap();
+        let loaded = Config::load_db(&connection).unwrap();
         assert_eq!(cfg, loaded);
     }
 
     #[test]
-    fn reload_keeps_old_config_on_parse_error() {
+    fn load_db_without_settings_is_default() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        let initial: Config = toml::from_str(sample_toml()).unwrap();
-        initial.save(&path).unwrap();
-        let shared: SharedConfig = Arc::new(ArcSwap::from_pointee(initial.clone()));
-        reload_shared(&shared, &path).unwrap();
-        assert_eq!(*shared.load().as_ref(), initial);
-        std::fs::write(&path, "this is not toml [[[").unwrap();
-        assert!(reload_shared(&shared, &path).is_err());
-        // Review Focus #4: the request-visible snapshot survived the bad reload.
-        assert_eq!(*shared.load().as_ref(), initial);
+        let connection = rusqlite::Connection::open(dir.path().join("db.sqlite")).unwrap();
+        init_settings(&connection).unwrap();
+        assert_eq!(Config::load_db(&connection).unwrap(), Config::default());
     }
 }

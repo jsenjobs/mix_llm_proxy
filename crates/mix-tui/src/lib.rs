@@ -1,6 +1,5 @@
 //! mix_llm_proxy terminal UI: an nsh component tree hosted on a ratatui surface.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,24 +14,22 @@ pub mod state;
 
 use state::Gateway;
 
-/// Run the UI until the user quits.
-pub fn run(config_path: PathBuf) -> anyhow::Result<()> {
-    let config = if config_path.exists() {
-        mix_core::config::Config::load(&config_path)?
-    } else {
-        // First run: seed a valid empty configuration so the UI can start.
-        let config = mix_core::config::Config::default();
-        config.save(&config_path)?;
-        config
-    };
-    let gateway = Gateway::start(config_path, config)?;
-    let result = run_surface(gateway);
-    result
+/// Run the UI until the user quits. Everything lives in the database.
+pub fn run() -> anyhow::Result<()> {
+    let home = mix_core::config::Config::home();
+    std::fs::create_dir_all(&home)?;
+    let connection = rusqlite::Connection::open(mix_core::config::Config::database_path())?;
+    mix_core::config::init_settings(&connection)?;
+    let config = mix_core::config::Config::load_db(&connection)?;
+    drop(connection);
+    let gateway = Gateway::start(config)?;
+    run_surface(gateway)
 }
 
 fn run_surface(gateway: Gateway) -> anyhow::Result<()> {
     let gateway = Arc::new(gateway);
-    app::install(gateway.clone());
+    let quit: app::QuitFlag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    app::install(gateway.clone(), quit.clone());
     let (wake_tx, wake_rx) = crossbeam_channel::unbounded::<()>();
     let mut options = AppOptions::default();
     options.wake = Some(Arc::new(move || {
@@ -45,9 +42,8 @@ fn run_surface(gateway: Gateway) -> anyhow::Result<()> {
 
     let mut session = terminal::Session::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::BufWriter::new(std::io::stdout())))?;
-    let quit = app::quit_signal();
     let result = nsh_platform_tui::run_app(&mut terminal, &mut view, |timeout| {
-        if quit.get() {
+        if quit.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(RunEvent::Exit);
         }
         // Wake early on UI events so the gateway's messages render promptly.
