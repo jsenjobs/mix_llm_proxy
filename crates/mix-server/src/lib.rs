@@ -184,6 +184,24 @@ pub struct ServerHandle {
 /// Bind and serve until `shutdown` fires.
 pub async fn start(state: AppState, listen: &str) -> std::io::Result<ServerHandle> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
+    serve_on(state, listener).await
+}
+
+/// Serve on an already-bound listener (the TUI binds before its window
+/// starts, so a busy port fails before any UI appears).
+pub async fn serve_listener(
+    state: AppState,
+    listener: std::net::TcpListener,
+) -> std::io::Result<ServerHandle> {
+    listener.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(listener)?;
+    serve_on(state, listener).await
+}
+
+async fn serve_on(
+    state: AppState,
+    listener: tokio::net::TcpListener,
+) -> std::io::Result<ServerHandle> {
     let addr = listener.local_addr()?;
     let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let app = router(state);

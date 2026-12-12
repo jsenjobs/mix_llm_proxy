@@ -28,7 +28,8 @@ pub fn logs_page() -> impl IntoElement {
                 .gap_2()
                 .child(
                     text("请求日志")
-                        .text_size(px(14.0))
+                        .text_size(px(15.0))
+                        .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
                         .text_color(nsh_base::theme().foreground),
                 )
                 .child(
@@ -93,12 +94,15 @@ pub fn logs_page() -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .px_1()
-                        .rounded(px(2.0))
+                        .px_3()
+                        .py_1()
+                        .rounded(px(8.0))
+                        .bg(nsh_base::theme().card)
                         .child(badge(row.status_code.to_string(), tone))
                         .child(
                             text(row.external_model.clone())
-                                .text_size(px(12.0))
+                                .text_size(px(13.0))
+                                .font_weight(nsh_core::element::FontWeight::MEDIUM)
                                 .text_color(nsh_base::theme().foreground),
                         )
                         .child(

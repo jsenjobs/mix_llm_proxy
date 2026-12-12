@@ -47,7 +47,7 @@ pub fn traditional() -> BTreeMap<&'static str, Vec<&'static str>> {
         ("agent.revert", vec!["ctrl+r"]),
         ("logs.pause", vec!["space"]),
         ("logs.follow", vec!["f"]),
-        ("help", vec!["?"]),
+        ("help", vec!["shift+/"]),
         ("quit", vec!["q"]),
     ])
 }
@@ -72,9 +72,35 @@ pub fn vim() -> BTreeMap<&'static str, Vec<&'static str>> {
         ("agent.revert", vec!["ctrl+r"]),
         ("logs.pause", vec!["space"]),
         ("logs.follow", vec!["f"]),
-        ("help", vec!["?"]),
+        ("help", vec!["shift+/"]),
         ("quit", vec!["q"]),
     ])
+}
+
+/// A human label for `action`, shown in the `?` overlay.
+pub fn action_label(action: &str) -> &'static str {
+    match action {
+        "list.up" => "上移光标",
+        "list.down" => "下移光标",
+        "list.top" => "跳到第一行",
+        "list.bottom" => "跳到最后一行",
+        "page.next" => "下一页",
+        "page.prev" => "上一页",
+        "item.edit" => "编辑选中项",
+        "item.add" => "新增（供应商）",
+        "item.delete" => "删除选中项",
+        "item.move_up" => "上移链路目标",
+        "item.move_down" => "下移链路目标",
+        "save" => "保存配置",
+        "refresh" => "探测选中供应商",
+        "agent.apply" => "应用 Agent 代理配置",
+        "agent.revert" => "还原 Agent 配置",
+        "logs.pause" => "暂停/继续日志",
+        "logs.follow" => "日志恢复实时",
+        "help" => "显示/隐藏本帮助",
+        "quit" => "退出",
+        _ => "",
+    }
 }
 
 /// The effective binding table: preset, then per-action overrides.

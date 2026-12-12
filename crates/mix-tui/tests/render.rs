@@ -382,3 +382,103 @@ fn mouse_click_switches_tabs() {
     let contents: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
     assert!(squeeze(&contents).contains("space"), "{contents}");
 }
+
+fn open_page(view: &mut AppView, terminal: &mut Terminal<TestBackend>, times: usize) {
+    for _ in 0..times {
+        press(view, "pagedown");
+        terminal.draw(|frame| view.render(frame, frame.area())).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn settings_rows_can_be_selected_and_edited() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut view, _rx, mut terminal) = surface(dir.path());
+    draw_until(&mut view, &mut terminal, "概览");
+    open_page(&mut view, &mut terminal, 5); // Settings
+    // Wide glyphs leave debris in the following Cell, so match on ASCII.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        terminal.draw(|frame| view.render(frame, frame.area())).unwrap();
+        let buffer = terminal.backend().buffer();
+        let raw: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        if raw.contains("HTTP") && raw.contains("traditional") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "settings page never drew: {raw}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Move to "日志保留天数" with End, then Enter opens the input.
+    press(&mut view, "end");
+    for _ in 0..5 {
+        terminal.draw(|frame| view.render(frame, frame.area())).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    press(&mut view, "enter");
+    let contents = squeeze(&draw_until(&mut view, &mut terminal, "编辑中"));
+    assert!(contents.contains("编辑"), "{contents}");
+    // Type a new value, commit, and check the draft took it.
+    for _ in 0..3 {
+        press(&mut view, "backspace");
+        terminal.draw(|frame| view.render(frame, frame.area())).unwrap();
+    }
+    press(&mut view, "7");
+    for _ in 0..5 {
+        terminal.draw(|frame| view.render(frame, frame.area())).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    press(&mut view, "enter");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        terminal.draw(|frame| view.render(frame, frame.area())).unwrap();
+        let buffer = terminal.backend().buffer();
+        let contents: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        // The status line carries wide glyphs with debris Cells between
+        // them, so match a run that stays contiguous.
+        if squeeze(&contents).contains("保存键") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "commit message missing: {contents}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn help_overlay_lists_bindings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut view, _rx, mut terminal) = surface(dir.path());
+    draw_until(&mut view, &mut terminal, "概览");
+    press(&mut view, "shift+/");
+    let contents = squeeze(&draw_until(&mut view, &mut terminal, "快捷键"));
+    assert!(contents.contains("退出"), "{contents}");
+    assert!(contents.contains("保存配置"), "{contents}");
+    press(&mut view, "escape");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        terminal.draw(|frame| view.render(frame, frame.area())).unwrap();
+        let buffer = terminal.backend().buffer();
+        let contents: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        if !squeeze(&contents).contains("快捷键") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "help never closed: {contents}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn busy_port_fails_before_the_ui_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("MIX_LLM_PROXY_HOME", dir.path().join("data")) };
+    // Hold the port the config asks for.
+    let mut config = config();
+    let holder = std::net::TcpListener::bind(&config.server.listen).unwrap();
+    let error = match mix_tui::state::Gateway::start(std::mem::take(&mut config)) {
+        Ok(_) => panic!("Gateway started on a busy port"),
+        Err(error) => error.to_string(),
+    };
+    drop(holder);
+    assert!(error.contains("已被占用"), "{error}");
+    assert!(error.contains("lsof"), "no kill hint: {error}");
+}

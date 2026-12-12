@@ -49,6 +49,10 @@ pub struct Ui {
     /// The open inline editor, if any.
     pub editor: Signal<Option<Editor>>,
     pub editor_field: Signal<EditorField>,
+    /// A settings row being edited in place (row index → text).
+    pub setting_editor: Signal<Option<(usize, Signal<String>)>>,
+    /// The `?` help overlay is showing.
+    pub help_open: Signal<bool>,
 }
 
 /// The provider field editor.
@@ -151,6 +155,8 @@ pub fn state() -> std::rc::Rc<Ui> {
                 health: signal(Default::default()),
                 editor: signal(None),
                 editor_field: signal(EditorField::Name),
+                setting_editor: signal(None),
+                help_open: signal(false),
                 gateway,
             })
         })
@@ -186,15 +192,15 @@ pub fn App() -> impl IntoElement {
         .flex_col()
         .bg(nsh_base::theme().background)
         .text_color(nsh_base::theme().foreground)
+        .text_size(px(14.0))
         .child(header(page))
-        .child(divider())
         .child(tabs(page))
-        .child(divider())
         .child(
             view()
                 .flex_1()
                 .flex_col()
-                .p_2()
+                .px_4()
+                .py_3()
                 .child(dynamic(move || match page.get() {
                     Page::Overview => crate::pages::overview::overview_page().into_element(),
                     Page::Providers => crate::pages::providers::providers_page().into_element(),
@@ -204,30 +210,180 @@ pub fn App() -> impl IntoElement {
                     Page::Settings => crate::pages::settings::settings_page().into_element(),
                 })),
         )
-        .child(divider())
+        .child(status_bar(status, keys_gateway))
+        .child(help_overlay(ui.help_open, ui.gateway.clone()))
+}
+
+fn header(page: Signal<Page>) -> impl IntoElement {
+    let _ = page;
+    let gateway = state().gateway.clone();
+    let started = gateway.started_at;
+    let header_gateway = gateway.clone();
+    view()
+        .h(px(34.0))
+        .px_4()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .bg(nsh_base::theme().card)
+        .border_b_1()
+        .border_color(nsh_base::theme().border)
         .child(
             view()
-                .h(px(20.0))
-                .px_2()
-                .flex_row()
-                .items_center()
-                .bg(nsh_base::theme().muted)
-                .child(
-                    text(move || status.get())
-                        .text_size(px(12.0))
-                        .text_color(nsh_base::theme().muted_foreground),
+                .w(px(10.0))
+                .h(px(10.0))
+                .rounded(px(5.0))
+                .bg(nsh_base::theme().primary),
+        )
+        .child(
+            text("mix_llm_proxy")
+                .text_size(px(14.0))
+                .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
+                .text_color(nsh_base::theme().foreground),
+        )
+        .child(
+            text(move || {
+                let config = header_gateway.config.load();
+                let uptime = started.elapsed().as_secs();
+                format!(
+                    "{}  ·  已运行 {:02}:{:02}:{:02}",
+                    config.server.listen,
+                    uptime / 3600,
+                    (uptime / 60) % 60,
+                    uptime % 60
                 )
-                .child(view().flex_1())
-                .child(
-                    text(move || keys::hint(&keys_gateway.config.load().keys))
-                        .text_size(px(12.0))
-                        .text_color(nsh_base::theme().muted_foreground),
-                ),
+            })
+            .text_size(px(12.0))
+            .text_color(nsh_base::theme().muted_foreground),
         )
 }
 
+fn tabs(page: Signal<Page>) -> impl IntoElement {
+    let mut row = view()
+        .h(px(38.0))
+        .px_4()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .bg(nsh_base::theme().card)
+        .border_b_1()
+        .border_color(nsh_base::theme().border);
+    for (target, label) in PAGES {
+        row = row.child(
+            view()
+                .px_3()
+                .py_1()
+                .flex_row()
+                .items_center()
+                .rounded(px(6.0))
+                .bg(move || {
+                    if page.get() == target {
+                        nsh_base::theme().primary
+                    } else {
+                        nsh_base::theme().card
+                    }
+                })
+                .on_press(move || page.set(target))
+                .child(
+                    text(label.to_string())
+                        .text_size(px(13.0))
+                        .text_color(move || {
+                            if page.get() == target {
+                                nsh_base::theme().primary_foreground
+                            } else {
+                                nsh_base::theme().muted_foreground
+                            }
+                        }),
+                ),
+        );
+    }
+    row
+}
+
+fn status_bar(status: Signal<String>, gateway: Arc<Gateway>) -> impl IntoElement {
+    view()
+        .h(px(26.0))
+        .px_4()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .bg(nsh_base::theme().card)
+        .border_t_1()
+        .border_color(nsh_base::theme().border)
+        .child(
+            text(move || status.get())
+                .text_size(px(12.0))
+                .text_color(nsh_base::theme().muted_foreground),
+        )
+        .child(view().flex_1())
+        .child(
+            text(move || keys::hint(&gateway.config.load().keys))
+                .text_size(px(12.0))
+                .text_color(nsh_base::theme().muted_foreground),
+        )
+}
+
+/// The `?` overlay: every bound key, grouped by action.
+fn help_overlay(open: Signal<bool>, gateway: Arc<Gateway>) -> impl IntoElement {
+    dynamic(move || {
+        if !open.get() {
+            return view().into_element();
+        }
+        let table = keys::bindings(&gateway.config.load().keys);
+        let mut rows = view().flex_col().gap_1();
+        for action in keys::ACTIONS {
+            let Some(bound) = table.get(*action) else {
+                continue;
+            };
+            rows = rows.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        text(bound.join(" / "))
+                            .w(px(160.0))
+                            .text_size(px(13.0))
+                            .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
+                            .text_color(nsh_base::theme().primary),
+                    )
+                    .child(
+                        text(keys::action_label(action))
+                            .text_size(px(13.0))
+                            .text_color(nsh_base::theme().foreground),
+                    ),
+            );
+        }
+        view()
+            .absolute()
+            .inset(px(0.0))
+            .bg(nsh_core::element::AdaptiveColor::from(nsh_core::Color::rgba(0, 0, 0, 160)))
+            .items_center()
+            .justify_center()
+            .child(
+                view()
+                    .w(px(520.0))
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .rounded(px(10.0))
+                    .bg(nsh_base::theme().card)
+                    .border_1()
+                    .border_color(nsh_base::theme().border)
+                    .child(
+                        text("快捷键（? 或 Esc 关闭）")
+                            .text_size(px(14.0))
+                            .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
+                            .text_color(nsh_base::theme().foreground),
+                    )
+                    .child(rows),
+            )
+            .into_element()
+    })
+}
+
 /// A one-pixel rule between regions.
-fn divider() -> impl IntoElement {
+pub fn divider() -> impl IntoElement {
     view()
         .h(px(1.0))
         .flex_shrink_0()
@@ -244,9 +400,15 @@ pub fn badge(label: String, tone: BadgeTone) -> impl IntoElement {
     };
     view()
         .px_2()
-        .rounded(px(3.0))
+        .py(px(1.0))
+        .rounded(px(8.0))
         .bg(background)
-        .child(text(label).text_size(px(11.0)).text_color(foreground))
+        .child(
+            text(label)
+                .text_size(px(11.0))
+                .font_weight(nsh_core::element::FontWeight::MEDIUM)
+                .text_color(foreground),
+        )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -317,8 +479,28 @@ fn install_keys() {
             pass_through: true,
             ..Default::default()
         },
-        move |_| crate::pages::cancel_editor(&app),
+        move |_| {
+            if app.help_open.get() {
+                app.help_open.set(false);
+            } else {
+                crate::pages::cancel_editor(&app);
+            }
+        },
     );
+    // Paging works the same under every preset: the preset's keys plus
+    // ctrl+left/right (arrows never type, so they stay unambiguous).
+    let app = ui.clone();
+    on_key("ctrl+right", move |_| crate::pages::next_page(&app, 1));
+    let app = ui.clone();
+    on_key("ctrl+left", move |_| crate::pages::next_page(&app, -1));
+    let app = ui.clone();
+    bind("list.top", std::rc::Rc::new(move || crate::pages::jump_selection(&app, false)));
+    let app = ui.clone();
+    bind("list.bottom", std::rc::Rc::new(move || crate::pages::jump_selection(&app, true)));
+    let app = ui.clone();
+    bind("logs.pause", std::rc::Rc::new(move || crate::pages::toggle_logs_paused(&app)));
+    let app = ui.clone();
+    bind("logs.follow", std::rc::Rc::new(move || crate::pages::resume_logs(&app)));
     let app = ui.clone();
     bind("item.move_up", std::rc::Rc::new(move || crate::pages::move_item(&app, -1)));
     let app = ui.clone();
@@ -330,6 +512,10 @@ fn install_keys() {
     let app = ui.clone();
     bind("agent.revert", std::rc::Rc::new(move || {
         crate::pages::takeover_action(&app, crate::pages::selected_agent(&app), false)
+    }));
+    let app = ui.clone();
+    bind("help", std::rc::Rc::new(move || {
+        app.help_open.update(|open| *open = !*open);
     }));
     let app = ui.clone();
     bind("quit", std::rc::Rc::new(move || {
@@ -451,82 +637,4 @@ fn shorten(text: &str, limit: usize) -> String {
     }
     let head: String = chars[..limit.saturating_sub(1)].iter().collect();
     format!("{head}…")
-}
-
-fn header(page: Signal<Page>) -> impl IntoElement {
-    let _ = page;
-    let gateway = state().gateway.clone();
-    let started = gateway.started_at;
-    let header_gateway = gateway.clone();
-    view()
-        .h(px(22.0))
-        .px_2()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .bg(nsh_base::theme().primary)
-        .child(
-            text("mix_llm_proxy")
-                .text_size(px(13.0))
-                .text_color(nsh_base::theme().primary_foreground),
-        )
-        .child(view().w(px(12.0)))
-        .child(
-            text(move || {
-                let config = header_gateway.config.load();
-                let uptime = started.elapsed().as_secs();
-                format!(
-                    "{} · 上电 {:02}:{:02}:{:02}",
-                    config.server.listen,
-                    uptime / 3600,
-                    (uptime / 60) % 60,
-                    uptime % 60
-                )
-            })
-            .text_size(px(12.0))
-            .text_color(nsh_base::theme().primary_foreground),
-        )
-}
-
-fn tabs(page: Signal<Page>) -> impl IntoElement {
-    let mut row = view()
-        .h(px(22.0))
-        .px_2()
-        .flex_row()
-        .items_center()
-        .gap_1()
-        .bg(nsh_base::theme().card);
-    for (target, label) in PAGES {
-        row = row.child(
-            view()
-                .px_3()
-                .flex_row()
-                .items_center()
-                .rounded(px(3.0))
-                .bg(move || {
-                    if page.get() == target {
-                        nsh_base::theme().primary
-                    } else {
-                        nsh_base::theme().card
-                    }
-                })
-                        .on_press(move || page.set(target))
-                .child(
-                    text(label.to_string())
-                        .text_size(px(12.0))
-                        .text_color(move || {
-                            if page.get() == target {
-                                nsh_base::theme().primary_foreground
-                            } else {
-                                nsh_base::theme().muted_foreground
-                            }
-                        }),
-                ),
-        );
-    }
-    row.child(view().flex_1()).child(
-        text(move || format!("{}", PAGES.len()))
-            .text_size(px(11.0))
-            .text_color(nsh_base::theme().muted_foreground),
-    )
 }

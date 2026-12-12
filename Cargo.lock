@@ -2513,6 +2513,7 @@ dependencies = [
  "arc-swap",
  "crossbeam-channel",
  "crossterm",
+ "libc",
  "mix-core",
  "mix-server",
  "nsh-base",

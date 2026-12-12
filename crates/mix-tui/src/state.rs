@@ -36,7 +36,19 @@ pub struct Gateway {
 
 impl Gateway {
     /// Start the gateway on a background thread with its own tokio runtime.
+    ///
+    /// The listen address is bound here, before the UI starts, so a busy
+    /// port fails loudly instead of showing a UI that never serves.
     pub fn start(initial: Config) -> anyhow::Result<Gateway> {
+        let listen = initial.server.listen.clone();
+        let listener = std::net::TcpListener::bind(&listen).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AddrInUse {
+                crate::port_in_use(&listen)
+            } else {
+                anyhow::anyhow!("无法监听 {listen}: {error}")
+            }
+        })?;
+        listener.set_nonblocking(true)?;
         let home = Config::home();
         std::fs::create_dir_all(&home)?;
         let database = Config::database_path();
@@ -80,8 +92,7 @@ impl Gateway {
                     let mut state = mix_server::AppState::new(thread_shared.clone(), (*thread_logs).clone_ref());
                     state.circuits = thread_circuits;
                     state.scripts = thread_scripts.clone();
-                    let listen = thread_shared.load().server.listen.clone();
-                    match mix_server::start(state, &listen).await {
+                    match mix_server::serve_listener(state, listener).await {
                         Ok(handle) => {
                             let _ = thread_events.send(ServerEvent::Listening(handle.addr));
                             // Settings are applied by the TUI's save action, which

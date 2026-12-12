@@ -87,7 +87,15 @@ fn serve(port_override: Option<u16>) -> anyhow::Result<()> {
         let state = mix_server::AppState::new(shared, logs);
         state.scripts.store(std::sync::Arc::new(scripts));
         let listen = state.config.load().server.listen.clone();
-        let handle = mix_server::start(state, &listen).await?;
+        let handle = mix_server::start(state, &listen)
+            .await
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AddrInUse {
+                    mix_tui::port_in_use(&listen)
+                } else {
+                    anyhow::anyhow!("无法监听 {listen}: {error}")
+                }
+            })?;
         println!("listening on http://{}", handle.addr);
         tokio::signal::ctrl_c().await?;
         let _ = handle.shutdown.send(());

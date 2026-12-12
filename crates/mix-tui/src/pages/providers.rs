@@ -23,20 +23,20 @@ fn provider_row(
     view()
         .flex_col()
         .gap_1()
-        .px_2()
-        .py_1()
-        .rounded(px(3.0))
+        .px_3()
+        .py_2()
+        .rounded(px(10.0))
         .bg(move || {
             if selected {
-                nsh_base::theme().card
+                nsh_base::theme().accent
             } else {
-                nsh_base::theme().background
+                nsh_base::theme().card
             }
         })
         .border_1()
         .border_color(move || {
             if selected {
-                nsh_base::theme().primary
+                nsh_base::theme().ring
             } else {
                 nsh_base::theme().border
             }
@@ -53,7 +53,8 @@ fn provider_row(
                 .gap_2()
                 .child(
                     text(name)
-                        .text_size(px(13.0))
+                        .text_size(px(14.0))
+                        .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
                         .text_color(move || nsh_base::theme().foreground),
                 )
                 .child(badge(
@@ -70,12 +71,12 @@ fn provider_row(
         )
         .child(
             text(base_url)
-                .text_size(px(11.0))
+                .text_size(px(12.0))
                 .text_color(move || nsh_base::theme().muted_foreground),
         )
         .child(
             text(usage)
-                .text_size(px(11.0))
+                .text_size(px(12.0))
                 .text_color(move || nsh_base::theme().muted_foreground),
         )
 }
@@ -100,18 +101,19 @@ pub fn providers_page() -> impl IntoElement {
                 .gap_2()
                 .child(
                     text("供应商")
-                        .text_size(px(14.0))
+                        .text_size(px(15.0))
+                        .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
                         .text_color(nsh_base::theme().foreground),
                 )
                 .child(
                     text(move || format!("{} 个", draft.with(|d| d.config.providers.len())))
-                        .text_size(px(11.0))
+                        .text_size(px(12.0))
                         .text_color(nsh_base::theme().muted_foreground),
                 )
                 .child(view().flex_1())
                 .child(
                     text("a 新增 · Enter 编辑 · r 探测 · d 删除")
-                        .text_size(px(11.0))
+                        .text_size(px(12.0))
                         .text_color(nsh_base::theme().muted_foreground),
                 ),
         )
@@ -209,15 +211,16 @@ fn editor_panel(editor: Signal<Option<crate::app::Editor>>, editor_field: Signal
             ];
             let mut panel = view()
                 .flex_col()
-                .gap_1()
-                .p_2()
-                .rounded(px(3.0))
+                .gap_2()
+                .p_3()
+                .rounded(px(10.0))
                 .bg(nsh_base::theme().card)
                 .border_1()
-                .border_color(nsh_base::theme().border)
+                .border_color(nsh_base::theme().ring)
                 .child(
                     text(format!("编辑 {}", current.name))
-                        .text_size(px(12.0))
+                        .text_size(px(13.0))
+                        .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
                         .text_color(nsh_base::theme().foreground),
                 );
             for (kind, label, value) in rows {
@@ -228,7 +231,8 @@ fn editor_panel(editor: Signal<Option<crate::app::Editor>>, editor_field: Signal
                         .gap_2()
                         .child(
                             text(label.to_string())
-                                .text_size(px(12.0))
+                                .w(px(90.0))
+                                .text_size(px(13.0))
                                 .text_color(move || {
                                     if editor_field.get() == kind {
                                         nsh_base::theme().primary
@@ -240,6 +244,10 @@ fn editor_panel(editor: Signal<Option<crate::app::Editor>>, editor_field: Signal
                         .child(
                             input()
                                 .flex_1()
+                                .py_1()
+                                .px_2()
+                                .rounded(px(6.0))
+                                .bg(nsh_base::theme().background)
                                 .auto_focus(move || editor_field.get() == kind)
                                 .value(move || value.get())
                                 .on_change(move |text: &str| value.set(text.to_owned())),

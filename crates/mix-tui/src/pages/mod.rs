@@ -42,7 +42,9 @@ pub fn row_count(ui: &Rc<Ui>, page: Page) -> usize {
         Page::Providers => ui.draft.with(|d| d.config.providers.len()),
         Page::Models => ui.draft.with(|d| d.config.mapped_models.len()),
         Page::Agents => 2,
-        _ => 0,
+        Page::Settings => crate::pages::settings::ROW_COUNT,
+        Page::Logs => 0,
+        Page::Overview => 0,
     }
 }
 
@@ -84,6 +86,39 @@ pub fn move_item(ui: &Rc<Ui>, delta: isize) {
         }
         _ => {}
     }
+}
+
+/// Move the cursor to the first (`last = false`) or last row of the page.
+pub fn jump_selection(ui: &Rc<Ui>, last: bool) {
+    let page = ui.page.get();
+    let count = row_count(ui, page);
+    if count == 0 {
+        return;
+    }
+    ui.select(page, if last { count - 1 } else { 0 });
+}
+
+/// Pause or resume the logs page's automatic refresh.
+pub fn toggle_logs_paused(ui: &Rc<Ui>) {
+    if ui.page.get() != Page::Logs {
+        return;
+    }
+    let paused = !ui.logs_paused.get();
+    ui.logs_paused.set(paused);
+    ui.status.set(if paused {
+        "日志已暂停".into()
+    } else {
+        "日志恢复实时".into()
+    });
+}
+
+/// Resume the logs page's live refresh (a no-op elsewhere).
+pub fn resume_logs(ui: &Rc<Ui>) {
+    if ui.page.get() != Page::Logs {
+        return;
+    }
+    ui.logs_paused.set(false);
+    ui.status.set("日志恢复实时".into());
 }
 
 /// Apply or revert an agent's managed configuration, then refresh status.
@@ -217,8 +252,13 @@ pub fn probe_selected(ui: &Rc<Ui>) {
 
 /// Open the inline editor for the selected provider.
 pub fn edit_selected(ui: &Rc<Ui>) {
-    if ui.page.get() != Page::Providers {
-        return;
+    match ui.page.get() {
+        Page::Settings => {
+            crate::pages::settings::edit_selected(ui);
+            return;
+        }
+        Page::Providers => {}
+        _ => return,
     }
     if ui.editor.get().is_some() {
         commit_editor(ui);
@@ -247,6 +287,10 @@ pub fn edit_selected(ui: &Rc<Ui>) {
 
 /// Write the open editor back into the draft.
 pub fn commit_editor(ui: &Rc<Ui>) {
+    if ui.page.get() == Page::Settings {
+        crate::pages::settings::commit_editor(ui);
+        return;
+    }
     let Some(editor) = ui.editor.get() else {
         return;
     };
@@ -272,6 +316,11 @@ pub fn commit_editor(ui: &Rc<Ui>) {
 
 /// Leave the editor without saving.
 pub fn cancel_editor(ui: &Rc<Ui>) {
+    if ui.setting_editor.with(|editor| editor.is_some()) {
+        ui.setting_editor.set(None);
+        ui.status.set("已取消编辑".into());
+        return;
+    }
     ui.editor.set(None);
     ui.status.set("已取消编辑".into());
 }
