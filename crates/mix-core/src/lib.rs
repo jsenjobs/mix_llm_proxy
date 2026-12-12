@@ -1,3 +1,4 @@
+pub mod circuit;
 pub mod config;
 pub mod logstore;
 pub mod probe;
