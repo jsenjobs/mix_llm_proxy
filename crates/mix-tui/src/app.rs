@@ -214,7 +214,17 @@ fn install_keys() {
     let app = ui.clone();
     bind("item.move_down", std::rc::Rc::new(move || crate::pages::move_item(&app, 1)));
     let app = ui.clone();
+    bind("agent.apply", std::rc::Rc::new(move || {
+        crate::pages::takeover_action(&app, crate::pages::selected_agent(&app), true)
+    }));
+    let app = ui.clone();
+    bind("agent.revert", std::rc::Rc::new(move || {
+        crate::pages::takeover_action(&app, crate::pages::selected_agent(&app), false)
+    }));
+    let app = ui.clone();
     bind("quit", std::rc::Rc::new(move || app.quit.set(true)));
+    // Refresh takeover status on first mount.
+    crate::pages::refresh_takeover(&ui);
     // Drain gateway events into the UI twice a second.
     let drained = ui.clone();
     set_interval(std::time::Duration::from_millis(200), move || {

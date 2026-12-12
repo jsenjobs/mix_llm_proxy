@@ -84,6 +84,47 @@ pub fn move_item(ui: &Rc<Ui>, delta: isize) {
     }
 }
 
+/// Apply or revert an agent's managed configuration, then refresh status.
+pub fn takeover_action(ui: &Rc<Ui>, kind: mix_core::takeover::AgentKind, apply: bool) {
+    let config = ui.draft.with(|draft| draft.config.clone());
+    let paths = mix_core::takeover::TakeoverPaths::system();
+    let result = if apply {
+        mix_core::takeover::apply(&paths, &config, kind)
+    } else {
+        mix_core::takeover::revert(&paths, kind)
+    };
+    match result {
+        Ok(()) => ui.status.set(format!(
+            "{} {}",
+            kind.key(),
+            if apply { "已应用" } else { "已还原" }
+        )),
+        Err(error) => ui.status.set(format!("{} 操作失败: {error}", kind.key())),
+    }
+    refresh_takeover(ui);
+}
+
+/// The agent the Agent page's cursor points at (only codex and dsh act).
+pub fn selected_agent(ui: &Rc<Ui>) -> mix_core::takeover::AgentKind {
+    match ui.selected_index(Page::Agents) {
+        1 => mix_core::takeover::AgentKind::Dsh,
+        _ => mix_core::takeover::AgentKind::Codex,
+    }
+}
+
+/// Recompute every agent's takeover status for display.
+pub fn refresh_takeover(ui: &Rc<Ui>) {
+    let config = ui.draft.with(|draft| draft.config.clone());
+    let paths = mix_core::takeover::TakeoverPaths::system();
+    let statuses = mix_core::takeover::status_all(&paths, &config);
+    ui.takeover.update(|map| {
+        map.clear();
+        for (kind, status) in statuses {
+            map.insert(kind.key().to_string(), status.label());
+        }
+    });
+}
+
 /// Validate the draft and save it through the gateway.
 pub fn save(ui: &Rc<Ui>) {
     let config = ui.draft.with(|draft| draft.config.clone());
