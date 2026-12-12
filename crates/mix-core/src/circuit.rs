@@ -124,6 +124,11 @@ impl Circuits {
     pub fn last_error(&self, provider: &str) -> Option<String> {
         self.entries.get(provider).and_then(|e| e.last_error.clone())
     }
+
+    /// The providers with any recorded outcome, for the UI's health column.
+    pub fn providers(&self) -> Vec<String> {
+        self.entries.keys().cloned().collect()
+    }
 }
 
 #[cfg(test)]

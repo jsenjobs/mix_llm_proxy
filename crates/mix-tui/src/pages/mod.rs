@@ -9,6 +9,8 @@ pub mod settings;
 
 use std::rc::Rc;
 
+use nsh_core::prelude::*;
+
 use crate::app::{PAGES, Page, Ui};
 
 /// Move the list cursor on the current page by `delta` rows.
@@ -102,6 +104,188 @@ pub fn takeover_action(ui: &Rc<Ui>, kind: mix_core::takeover::AgentKind, apply: 
         Err(error) => ui.status.set(format!("{} 操作失败: {error}", kind.key())),
     }
     refresh_takeover(ui);
+}
+
+/// Add a new provider row and open it for editing.
+pub fn add_provider(ui: &Rc<Ui>) {
+    if ui.page.get() != Page::Providers {
+        return;
+    }
+    ui.draft.update(|draft| {
+        let mut index = draft.config.providers.len() + 1;
+        let mut name = format!("provider{index}");
+        while draft.config.providers.contains_key(&name) {
+            index += 1;
+            name = format!("provider{index}");
+        }
+        draft
+            .config
+            .providers
+            .insert(name, mix_core::config::Provider::default());
+        draft.dirty = true;
+    });
+    let index = row_count(ui, Page::Providers).saturating_sub(1);
+    ui.select(Page::Providers, index);
+    edit_selected(ui);
+}
+
+/// Delete the selected provider after clearing its references.
+pub fn delete_selected(ui: &Rc<Ui>) {
+    if ui.page.get() != Page::Providers {
+        return;
+    }
+    let index = ui.selected_index(Page::Providers);
+    let Some(name) = ui
+        .draft
+        .with(|d| d.config.providers.keys().nth(index).cloned())
+    else {
+        return;
+    };
+    let used: Vec<String> = ui.draft.with(|d| {
+        let mut used = Vec::new();
+        for (model, mapped) in &d.config.mapped_models {
+            for protocol in [
+                mix_core::protocol::Protocol::Messages,
+                mix_core::protocol::Protocol::Responses,
+                mix_core::protocol::Protocol::Chat,
+            ] {
+                if mapped.chain(protocol).iter().any(|t| t.provider == name) {
+                    used.push(format!("{model}/{}", protocol.key()));
+                }
+            }
+        }
+        used
+    });
+    if !used.is_empty() {
+        ui.status
+            .set(format!("{name} 仍被引用（{}），先删除这些目标", used.join(", ")));
+        return;
+    }
+    let removed = ui.draft.with(|draft| draft.config.providers.contains_key(&name));
+    if removed {
+        ui.draft.update(|draft| {
+            draft.config.providers.remove(&name);
+            draft.dirty = true;
+        });
+    }
+    if removed {
+        let count = row_count(ui, Page::Providers);
+        ui.select(Page::Providers, index.min(count.saturating_sub(1)));
+        ui.status.set(format!("已删除 {name}，按保存键写入配置"));
+    }
+}
+
+/// Re-probe the selected provider (protocols, models, usage).
+pub fn probe_selected(ui: &Rc<Ui>) {
+    let page = ui.page.get();
+    let name = match page {
+        Page::Providers => {
+            let index = ui.selected_index(Page::Providers);
+            ui.draft
+                .with(|d| d.config.providers.keys().nth(index).cloned())
+        }
+        _ => None,
+    };
+    let Some(name) = name else {
+        return;
+    };
+    let config = ui.draft.with(|d| d.config.clone());
+    let (tx, rx) = crossbeam_channel::unbounded();
+    crate::state::spawn_probe(name.clone(), config, ui.gateway.home.clone(), tx);
+    ui.status.set(format!("正在探测 {name}"));
+    let ui = ui.clone();
+    set_interval(std::time::Duration::from_millis(100), move || {
+        if let Ok(crate::state::ServerEvent::ProbeDone { provider, report }) = rx.try_recv() {
+            ui.probe_cache.update(|cache| {
+                cache.0.insert(provider.clone(), report.clone());
+            });
+            let usage = report
+                .usage
+                .as_ref()
+                .map(|u| u.lines.join(" · "))
+                .unwrap_or_else(|| "无用量接口".into());
+            ui.status.set(format!(
+                "{}: {} 个模型, {} 项非空协议, 用量 {}",
+                provider,
+                report.models.len(),
+                report.protocols.len(),
+                usage
+            ));
+        }
+    });
+}
+
+/// Open the inline editor for the selected provider.
+pub fn edit_selected(ui: &Rc<Ui>) {
+    if ui.page.get() != Page::Providers {
+        return;
+    }
+    if ui.editor.get().is_some() {
+        commit_editor(ui);
+        return;
+    }
+    let index = ui.selected_index(Page::Providers);
+    let Some((name, provider)) = ui.draft.with(|d| {
+        d.config
+            .providers
+            .iter()
+            .nth(index)
+            .map(|(name, provider)| (name.clone(), provider.clone()))
+    }) else {
+        return;
+    };
+    let editor = crate::app::Editor {
+        name: name.clone(),
+        name_value: signal(name.clone()),
+        base_value: signal(provider.base_url.clone()),
+        key_value: signal(provider.api_key.clone()),
+    };
+    ui.editor_field.set(crate::app::EditorField::Name);
+    ui.editor.set(Some(editor));
+    ui.status.set(format!("编辑 {name}：Tab 切换字段，Enter 保存，Esc 取消"));
+}
+
+/// Write the open editor back into the draft.
+pub fn commit_editor(ui: &Rc<Ui>) {
+    let Some(editor) = ui.editor.get() else {
+        return;
+    };
+    let new_name = editor.name_value.get().trim().to_string();
+    let base = editor.base_value.get().trim().to_string();
+    let key = editor.key_value.get().trim().to_string();
+    if new_name.is_empty() {
+        ui.status.set("供应商名称不能为空".into());
+        return;
+    }
+    let old_name = editor.name.clone();
+    ui.draft.update(|draft| {
+        if let Some(mut provider) = draft.config.providers.remove(&old_name) {
+            provider.base_url = base;
+            provider.api_key = key;
+            draft.config.providers.insert(new_name.clone(), provider);
+        }
+        draft.dirty = true;
+    });
+    ui.editor.set(None);
+    ui.status.set(format!("{new_name} 已修改，按保存键写入配置"));
+}
+
+/// Leave the editor without saving.
+pub fn cancel_editor(ui: &Rc<Ui>) {
+    ui.editor.set(None);
+    ui.status.set("已取消编辑".into());
+}
+
+/// Move the editor's focus to the next field.
+pub fn next_editor_field(ui: &Rc<Ui>) {
+    let next = if ui.editor_field.get() == crate::app::EditorField::ApiKey {
+        crate::app::EditorField::Name
+    } else if ui.editor_field.get() == crate::app::EditorField::Name {
+        crate::app::EditorField::BaseUrl
+    } else {
+        crate::app::EditorField::ApiKey
+    };
+    ui.editor_field.set(next);
 }
 
 /// The agent the Agent page's cursor points at (only codex and dsh act).

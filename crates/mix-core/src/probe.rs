@@ -25,6 +25,118 @@ pub struct ProbeReport {
     pub protocols: BTreeSet<Protocol>,
     pub models: Vec<ModelInfo>,
     pub models_error: Option<String>,
+    /// Usage/limits the provider exposes, when it has a usage endpoint.
+    pub usage: Option<UsageReport>,
+}
+
+/// A provider's own usage/limits reading, normalized.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageReport {
+    /// One line per window the provider reports (e.g. "rolling 0% (resets …)").
+    pub lines: Vec<String>,
+    /// When the provider says the earliest window resets (unix ms).
+    pub resets_at_ms: Option<i64>,
+}
+
+/// Paths providers are known to expose usage on; first answer wins.
+const USAGE_PATHS: &[&str] = &["/usage", "/v1/usage", "/limits"];
+
+/// Probe a provider's usage endpoint, if it has one.
+pub async fn probe_usage(p: &Provider, client: &reqwest::Client) -> Option<UsageReport> {
+    for path in USAGE_PATHS {
+        let url = format!("{}{path}", provider_base(p, Protocol::Chat));
+        let mut request = client.get(&url).timeout(PROBE_TIMEOUT);
+        for (name, value) in auth_headers(p, Protocol::Messages) {
+            request = request.header(name, value);
+        }
+        for (name, value) in auth_headers(p, Protocol::Chat) {
+            request = request.header(name, value);
+        }
+        let Ok(response) = request.send().await else {
+            continue;
+        };
+        if !response.status().is_success() {
+            continue;
+        }
+        let Ok(json) = response.json::<serde_json::Value>().await else {
+            continue;
+        };
+        if let Some(report) = normalize_usage(&json) {
+            return Some(report);
+        }
+    }
+    None
+}
+
+/// Turn a provider's usage JSON into display lines. Understands the
+/// `{usage: {window: {percent, resetsAt}}}` shape and falls back to listing
+/// numeric leaves.
+fn normalize_usage(json: &serde_json::Value) -> Option<UsageReport> {
+    let mut lines = Vec::new();
+    let mut resets_at_ms = None;
+    let root = json.get("usage").unwrap_or(json);
+    if let Some(map) = root.as_object() {
+        for (window, value) in map {
+            let Some(fields) = value.as_object() else {
+                continue;
+            };
+            let percent = fields.get("percent").and_then(|v| v.as_f64());
+            let status = fields.get("status").and_then(|v| v.as_str());
+            let resets = fields.get("resetsAt").and_then(|v| v.as_str());
+            if percent.is_none() && status.is_none() && resets.is_none() {
+                continue;
+            }
+            let mut line = window.clone();
+            if let Some(percent) = percent {
+                line.push_str(&format!(" {percent:.0}%"));
+            }
+            if let Some(status) = status {
+                line.push_str(&format!(" [{status}]"));
+            }
+            if let Some(resets) = resets {
+                line.push_str(&format!(" resets {resets}"));
+                if let Some(ms) = parse_iso_ms(resets) {
+                    resets_at_ms = Some(resets_at_ms.map_or(ms, |curr: i64| curr.min(ms)));
+                }
+            }
+            lines.push(line);
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(UsageReport {
+        lines,
+        resets_at_ms,
+    })
+}
+
+/// Parse an RFC 3339 timestamp into unix ms (no chrono dependency).
+fn parse_iso_ms(text: &str) -> Option<i64> {
+    // 2026-12-13T02:43:25.305Z
+    let bytes = text.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    let year: i64 = text.get(0..4)?.parse().ok()?;
+    let month: i64 = text.get(5..7)?.parse().ok()?;
+    let day: i64 = text.get(8..10)?.parse().ok()?;
+    let hour: i64 = text.get(11..13)?.parse().ok()?;
+    let minute: i64 = text.get(14..16)?.parse().ok()?;
+    let second: i64 = text.get(17..19)?.parse().ok()?;
+    // Days since the unix epoch (civil-from-days, Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let millis: i64 = text
+        .get(20..23)
+        .and_then(|fraction| fraction.parse().ok())
+        .unwrap_or(0);
+    Some((days * 86_400 + hour * 3_600 + minute * 60 + second) * 1000 + millis)
 }
 
 /// A reusable, disposable cache of probe reports (`capabilities.json`).
@@ -111,6 +223,7 @@ pub async fn probe_provider(p: &Provider, client: &reqwest::Client) -> ProbeRepo
         Ok(models) => report.models = models,
         Err(error) => report.models_error = Some(error),
     }
+    report.usage = probe_usage(p, client).await;
     report
 }
 

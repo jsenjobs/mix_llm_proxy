@@ -72,3 +72,34 @@ async fn missing_endpoints_are_unsupported_and_model_errors_are_reported() {
     assert!(report.models.is_empty());
     assert!(report.models_error.is_some());
 }
+
+#[tokio::test]
+async fn detects_usage_endpoint_and_parses_windows() {
+    let app = axum::Router::new()
+        .route("/messages", axum::routing::post(|| async { axum::http::StatusCode::BAD_REQUEST }))
+        .route("/chat/completions", axum::routing::post(|| async { axum::http::StatusCode::BAD_REQUEST }))
+        .route("/models", axum::routing::get(|| async { axum::Json(serde_json::json!({"data": []})) }))
+        .route("/usage", axum::routing::get(|| async {
+            axum::Json(serde_json::json!({"usage": {
+                "rolling": {"status": "ok", "percent": 12.5, "resetsAt": "2026-12-13T02:43:25.305Z"},
+                "weekly": {"status": "limited", "percent": 91.0, "resetsAt": "2026-12-14T00:00:00.000Z"}
+            }}))
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    let report = probe_provider(&provider(&format!("http://{addr}")), &client).await;
+    let usage = report.usage.expect("usage detected");
+    assert!(usage.lines.iter().any(|l| l.contains("rolling 12%")), "{:?}", usage.lines);
+    assert!(usage.lines.iter().any(|l| l.contains("weekly 91%")), "{:?}", usage.lines);
+    assert_eq!(usage.resets_at_ms, Some(1797129805305));
+}
+
+#[tokio::test]
+async fn providers_without_usage_endpoint_have_no_usage() {
+    let addr = partial_upstream().await;
+    let client = reqwest::Client::new();
+    let report = probe_provider(&provider(&format!("http://{addr}")), &client).await;
+    assert!(report.usage.is_none());
+}

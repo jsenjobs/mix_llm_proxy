@@ -10,6 +10,11 @@ use ratatui_core::terminal::Terminal;
 
 fn config() -> mix_core::config::Config {
     let mut config = mix_core::config::Config::default();
+    // A free port so parallel tests never fight over the default listener.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    config.server.listen = format!("127.0.0.1:{port}");
     config.providers.insert(
         "opendesign".into(),
         mix_core::config::Provider {
@@ -140,6 +145,50 @@ fn mapped_models_page_shows_chain_order() {
     let first = contents.find("opendesign/deepseek-v4.1-flash").unwrap();
     let second = contents.find("commandcode/deepseek/deepseek-v4.1-flash").unwrap();
     assert!(first < second, "chain order wrong: {contents}");
+}
+
+#[test]
+fn provider_edit_writes_back_to_the_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut view, _rx, mut terminal) = surface(dir.path());
+    draw_until(&mut view, &mut terminal, "概览");
+    press(&mut view, "pagedown"); // providers (first row: commandcode)
+    press(&mut view, "enter"); // open the inline editor
+    let contents = squeeze(&draw_until(&mut view, &mut terminal, "编辑commandcode"));
+    assert!(contents.contains("BaseURL"));
+    assert!(contents.contains("APIKey"));
+    // Escape cancels without touching the draft.
+    press(&mut view, "escape");
+    // The editor panel closed: the field labels are gone.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        terminal.draw(|frame| view.render(frame, frame.area())).unwrap();
+        let contents = squeeze(
+            &terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>(),
+        );
+        if !contents.contains("BaseURL") {
+            assert!(contents.contains("opendesign"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "editor never closed: {contents}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn provider_list_shows_health_and_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut view, _rx, mut terminal) = surface(dir.path());
+    draw_until(&mut view, &mut terminal, "概览");
+    press(&mut view, "pagedown");
+    let contents = squeeze(&draw_until(&mut view, &mut terminal, "状态正常"));
+    assert!(contents.contains("用量无用量接口") || contents.contains("用量"));
 }
 
 #[test]

@@ -44,6 +44,29 @@ pub struct Ui {
     pub protocol_tab: Signal<mix_core::protocol::Protocol>,
     /// Set by the quit action.
     pub quit: Signal<bool>,
+    /// Per-provider health line ("正常" / "冷却中 · 12s" / "半开探测").
+    pub health: Signal<std::collections::BTreeMap<String, String>>,
+    /// The open inline editor, if any.
+    pub editor: Signal<Option<Editor>>,
+    pub editor_field: Signal<EditorField>,
+}
+
+/// The provider field editor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EditorField {
+    #[default]
+    Name,
+    BaseUrl,
+    ApiKey,
+}
+
+/// A provider being edited in place.
+#[derive(Clone, PartialEq)]
+pub struct Editor {
+    pub name: String,
+    pub name_value: Signal<String>,
+    pub base_value: Signal<String>,
+    pub key_value: Signal<String>,
 }
 
 /// A shareable handle to the UI signals for the pages module.
@@ -117,6 +140,9 @@ pub fn state() -> std::rc::Rc<Ui> {
                 logs_paused: signal(false),
                 protocol_tab: signal(mix_core::protocol::Protocol::Responses),
                 quit: quit_signal(),
+                health: signal(Default::default()),
+                editor: signal(None),
+                editor_field: signal(EditorField::Name),
                 gateway,
             })
         })
@@ -210,6 +236,33 @@ fn install_keys() {
     let app = ui.clone();
     bind("save", std::rc::Rc::new(move || crate::pages::save(&app)));
     let app = ui.clone();
+    bind("item.edit", std::rc::Rc::new(move || crate::pages::edit_selected(&app)));
+    let app = ui.clone();
+    bind("item.add", std::rc::Rc::new(move || crate::pages::add_provider(&app)));
+    let app = ui.clone();
+    bind("item.delete", std::rc::Rc::new(move || crate::pages::delete_selected(&app)));
+    let app = ui.clone();
+    bind("refresh", std::rc::Rc::new(move || crate::pages::probe_selected(&app)));
+    // Editor-local keys (registered last so they see the event first).
+    let app = ui.clone();
+    on_key_with(
+        "tab",
+        nsh_core::element::KeyOptions {
+            pass_through: true,
+            ..Default::default()
+        },
+        move |_| crate::pages::next_editor_field(&app),
+    );
+    let app = ui.clone();
+    on_key_with(
+        "escape",
+        nsh_core::element::KeyOptions {
+            pass_through: true,
+            ..Default::default()
+        },
+        move |_| crate::pages::cancel_editor(&app),
+    );
+    let app = ui.clone();
     bind("item.move_up", std::rc::Rc::new(move || crate::pages::move_item(&app, -1)));
     let app = ui.clone();
     bind("item.move_down", std::rc::Rc::new(move || crate::pages::move_item(&app, 1)));
@@ -225,6 +278,36 @@ fn install_keys() {
     bind("quit", std::rc::Rc::new(move || app.quit.set(true)));
     // Refresh takeover status on first mount.
     crate::pages::refresh_takeover(&ui);
+    // Provider health from the circuit breaker, refreshed continuously.
+    let health_ui = ui.clone();
+    set_interval(std::time::Duration::from_millis(300), move || {
+        let circuits = health_ui.gateway.circuits.lock().unwrap();
+        let now = std::time::Instant::now();
+        let mut map = std::collections::BTreeMap::new();
+        let names: Vec<String> = health_ui
+            .gateway
+            .config
+            .load()
+            .providers
+            .keys()
+            .cloned()
+            .collect();
+        for name in names {
+            let status = match circuits.state(&name, now) {
+                mix_core::circuit::CircuitView::Closed => "正常".to_string(),
+                mix_core::circuit::CircuitView::HalfOpen => "半开探测".to_string(),
+                mix_core::circuit::CircuitView::Open { until } => {
+                    let left = until.saturating_duration_since(now).as_secs();
+                    match circuits.last_error(&name) {
+                        Some(error) => format!("冷却中 {left}s · {}", shorten(&error, 40)),
+                        None => format!("冷却中 {left}s"),
+                    }
+                }
+            };
+            map.insert(name, status);
+        }
+        health_ui.health.set(map);
+    });
     // Drain gateway events into the UI twice a second.
     let drained = ui.clone();
     set_interval(std::time::Duration::from_millis(200), move || {
@@ -238,7 +321,10 @@ fn install_keys() {
                     drained.status.set(format!("网关错误: {error}"));
                 }
                 crate::state::ServerEvent::Listening(addr) => {
-                    drained.status.set(format!("已监听 {addr}"));
+                    // Do not clobber a user-facing message (edit hint, save result).
+                    if drained.status.get().is_empty() {
+                        drained.status.set(format!("已监听 {addr}"));
+                    }
                 }
                 crate::state::ServerEvent::ProbeDone { provider, report } => {
                     drained.probe_cache.update(|cache| {
@@ -253,6 +339,15 @@ fn install_keys() {
         }
         let _ = drained.quit.get();
     });
+}
+
+fn shorten(text: &str, limit: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= limit {
+        return text.to_string();
+    }
+    let head: String = chars[..limit.saturating_sub(1)].iter().collect();
+    format!("{head}…")
 }
 
 fn header(page: Signal<Page>) -> impl IntoElement {
