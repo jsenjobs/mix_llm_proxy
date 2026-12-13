@@ -11,6 +11,7 @@ fn provider_row(
     base_url: String,
     key_ok: bool,
     protocols: String,
+    advertised: String,
     usage: String,
     health: String,
     tone: BadgeTone,
@@ -66,6 +67,11 @@ fn provider_row(
                     },
                 ))
                 .child(badge(protocols, BadgeTone::Muted))
+                .child(
+                    text(advertised)
+                        .text_size(px(11.0))
+                        .text_color(move || nsh_base::theme().muted_foreground),
+                )
                 .child(view().flex_1())
                 .child(badge(health, tone)),
         )
@@ -179,11 +185,40 @@ pub fn providers_page() -> impl IntoElement {
                         Some(_) => "无用量接口".into(),
                         None => "按 r 探测用量与协议".into(),
                     });
+                // Which protocols some mapped model routes to this provider on.
+                let advertised = {
+                    let mut seen: Vec<&str> = Vec::new();
+                    for mapped in draft
+                        .with(|d| d.config.mapped_models.clone())
+                        .values()
+                    {
+                        for protocol in [
+                            mix_core::protocol::Protocol::Messages,
+                            mix_core::protocol::Protocol::Responses,
+                            mix_core::protocol::Protocol::Chat,
+                        ] {
+                            if mapped
+                                .chain(protocol)
+                                .iter()
+                                .any(|target| target.provider == name)
+                                && !seen.contains(&protocol.key())
+                            {
+                                seen.push(protocol.key());
+                            }
+                        }
+                    }
+                    if seen.is_empty() {
+                        "未在任何映射链路中".to_string()
+                    } else {
+                        format!("链路：{}", seen.join(" · "))
+                    }
+                };
                 list = list.child(provider_row(
                     name,
                     provider.base_url,
                     key_ok,
                     protocols,
+                    advertised,
                     usage,
                     health_text,
                     tone,

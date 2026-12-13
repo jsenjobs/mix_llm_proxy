@@ -55,7 +55,12 @@ pub struct Ui {
     pub agent_editor: Signal<Option<AgentEditor>>,
     /// The `?` help overlay is showing.
     pub help_open: Signal<bool>,
+    /// The log detail modal: the request row and its attempts, when open.
+    pub detail: Signal<Option<(mix_core::logstore::RequestRow, Vec<mix_core::logstore::AttemptRecord>)>>,
+    /// In-progress multi-field editor state; one shape for every modal.
+    pub kit: Signal<Option<crate::kit::KitState>>,
 }
+
 
 /// One field of the agent editor.
 #[derive(Clone, PartialEq)]
@@ -176,6 +181,11 @@ pub fn state() -> std::rc::Rc<Ui> {
                 setting_editor: signal(None),
                 agent_editor: signal(None),
                 help_open: signal(false),
+                detail: nsh_core::element::reactive::signal_with(
+                    None,
+                    nsh_core::element::reactive::SignalEquals::Never,
+                ),
+                kit: signal(None),
                 gateway,
             })
         })
@@ -231,6 +241,12 @@ pub fn App() -> impl IntoElement {
         )
         .child(status_bar(status, keys_gateway))
         .child(help_overlay(ui.help_open, ui.gateway.clone()))
+        .child(
+            // The overlay is positioned against the root surface, so the
+            // stack sits directly on it (a bare `view()` wrapper collapsed
+            // to zero height and the popup never showed).
+            crate::pages::modals::modal_root(ui.clone()),
+        )
 }
 
 fn header(page: Signal<Page>) -> impl IntoElement {
@@ -238,6 +254,11 @@ fn header(page: Signal<Page>) -> impl IntoElement {
     let gateway = state().gateway.clone();
     let started = gateway.started_at;
     let header_gateway = gateway.clone();
+    // The uptime label must re-render on its own; nothing else re-reads it.
+    let tick = signal(0u32);
+    set_interval(std::time::Duration::from_secs(1), move || {
+        tick.update(|value| *value = value.wrapping_add(1));
+    });
     view()
         .h(px(34.0))
         .px_4()
@@ -262,6 +283,7 @@ fn header(page: Signal<Page>) -> impl IntoElement {
         )
         .child(
             text(move || {
+                let _ = tick.get();
                 let config = header_gateway.config.load();
                 let uptime = started.elapsed().as_secs();
                 format!(
@@ -373,10 +395,10 @@ fn help_overlay(open: Signal<bool>, gateway: Arc<Gateway>) -> impl IntoElement {
                     ),
             );
         }
+        nsh_core::element::modal().child(
         view()
-            .absolute()
-            .inset(px(0.0))
-            .bg(nsh_core::element::AdaptiveColor::from(nsh_core::Color::rgba(0, 0, 0, 160)))
+            .size_full()
+            .bg(nsh_core::element::AdaptiveColor::from(nsh_base::theme().background))
             .items_center()
             .justify_center()
             .child(
@@ -396,8 +418,9 @@ fn help_overlay(open: Signal<bool>, gateway: Arc<Gateway>) -> impl IntoElement {
                             .text_color(nsh_base::theme().foreground),
                     )
                     .child(rows),
-            )
-            .into_element()
+            ),
+        )
+        .into_element()
     })
 }
 
@@ -442,27 +465,99 @@ pub enum BadgeTone {
 fn install_keys() {
     let ui = state();
     let config = ui.gateway.config.load();
-    let bindings = keys::bindings(&config.keys);
+    // Bind the union of both presets and every override, and check the
+    // live config when the key fires: switching the preset in Settings
+    // then takes effect at once, without remounting the app.
+    let mut union: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for table in [keys::traditional(), keys::vim()] {
+        for (action, keys) in table {
+            for key in keys {
+                union
+                    .entry(action.to_string())
+                    .or_default()
+                    .insert(key.to_string());
+            }
+        }
+    }
+    for (action, keys) in &config.keys.bindings {
+        if keys::ACTIONS.contains(&action.as_str()) {
+            for key in keys {
+                union.entry(action.clone()).or_default().insert(key.clone());
+            }
+        }
+    }
     let bind = |action: &str, run: std::rc::Rc<dyn Fn()>| {
-        for key in bindings.get(action).cloned().unwrap_or_default() {
+        for key in union.get(action).cloned().unwrap_or_default() {
             let run = run.clone();
-            on_key(&key, move |_| run());
+            let action = action.to_string();
+            let gateway = ui.gateway.clone();
+            let pressed = key.clone();
+            on_key(&key, move |_| {
+                // Only the active preset's own keys act; the other
+                // preset's keys stay inert.
+                let config = gateway.config.load();
+                if keys::binding(&config.keys, &action)
+                    .iter()
+                    .any(|k| k == &pressed)
+                {
+                    run();
+                }
+            });
+        }
+    };
+    // While a modal is open the arrow keys drive its focus, not the page;
+    // they must fire even with a text input focused, so `When::Always`.
+    let bind_always = |action: &str, run: std::rc::Rc<dyn Fn()>| {
+        for key in union.get(action).cloned().unwrap_or_default() {
+            let run = run.clone();
+            let action = action.to_string();
+            let gateway = ui.gateway.clone();
+            let pressed = key.clone();
+            on_key_with(
+                &key,
+                nsh_core::element::KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    let config = gateway.config.load();
+                    if keys::binding(&config.keys, &action)
+                        .iter()
+                        .any(|k| k == &pressed)
+                    {
+                        run();
+                    }
+                },
+            );
         }
     };
     let nav = ui.clone();
-    bind("list.down", std::rc::Rc::new(move || crate::pages::move_selection(&nav, 1)));
+    bind_always("list.down", std::rc::Rc::new(move || {
+        if nav.kit.with(|kit| kit.is_some()) {
+            crate::pages::modals::move_focus(&nav, 1);
+        } else {
+            crate::pages::move_selection(&nav, 1)
+        }
+    }));
     let nav = ui.clone();
-    bind("list.up", std::rc::Rc::new(move || crate::pages::move_selection(&nav, -1)));
+    bind_always("list.up", std::rc::Rc::new(move || {
+        if nav.kit.with(|kit| kit.is_some()) {
+            crate::pages::modals::move_focus(&nav, -1);
+        } else {
+            crate::pages::move_selection(&nav, -1)
+        }
+    }));
     let nav = ui.clone();
     bind("page.next", std::rc::Rc::new(move || crate::pages::next_page(&nav, 1)));
     let nav = ui.clone();
     bind("page.prev", std::rc::Rc::new(move || crate::pages::next_page(&nav, -1)));
     let app = ui.clone();
-    bind("save", std::rc::Rc::new(move || crate::pages::save(&app)));
-    let app = ui.clone();
     bind("item.edit", std::rc::Rc::new(move || crate::pages::edit_selected(&app)));
     // Enter commits the open editor even while a field has the keyboard
-    // focus (a text input otherwise takes Return as its own submit).
+    // focus (a text input otherwise takes Return as its own submit). On a
+    // two-state row (a switch, a model checkbox) it flips the row instead:
+    // Tab moves the focus off switches, so Enter is how they change.
     let app = ui.clone();
     on_key_with(
         "enter",
@@ -495,7 +590,9 @@ fn install_keys() {
             ..Default::default()
         },
         move |_| {
-            if app.agent_editor.with(|editor| editor.is_some()) {
+            if app.kit.with(|kit| kit.is_some()) {
+                crate::pages::modals::next_field(&app);
+            } else if app.agent_editor.with(|editor| editor.is_some()) {
                 crate::pages::next_agent_field(&app);
             } else {
                 crate::pages::next_editor_field(&app);
@@ -518,6 +615,33 @@ fn install_keys() {
             }
         },
     );
+    // ←/→ in a modal cycle its selector; elsewhere they page.
+    let app = ui.clone();
+    on_key_with(
+        "right",
+        nsh_core::element::KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            ..Default::default()
+        },
+        move |_| {
+            if app.kit.with(|kit| kit.is_some()) {
+                crate::pages::modals::cycle_choice(&app, 1);
+            }
+        },
+    );
+    let app = ui.clone();
+    on_key_with(
+        "left",
+        nsh_core::element::KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            ..Default::default()
+        },
+        move |_| {
+            if app.kit.with(|kit| kit.is_some()) {
+                crate::pages::modals::cycle_choice(&app, -1);
+            }
+        },
+    );
     // Paging works the same under every preset: the preset's keys plus
     // ctrl+left/right (arrows never type, so they stay unambiguous).
     let app = ui.clone();
@@ -529,7 +653,13 @@ fn install_keys() {
     let app = ui.clone();
     bind("list.bottom", std::rc::Rc::new(move || crate::pages::jump_selection(&app, true)));
     let app = ui.clone();
-    bind("logs.pause", std::rc::Rc::new(move || crate::pages::toggle_logs_paused(&app)));
+    bind("logs.pause", std::rc::Rc::new(move || {
+        if app.kit.with(|kit| kit.is_some()) {
+            crate::pages::modals::toggle_focused(&app);
+        } else {
+            crate::pages::toggle_logs_paused(&app)
+        }
+    }));
     let app = ui.clone();
     bind("logs.follow", std::rc::Rc::new(move || crate::pages::resume_logs(&app)));
     let app = ui.clone();
@@ -548,6 +678,23 @@ fn install_keys() {
     bind("help", std::rc::Rc::new(move || {
         app.help_open.update(|open| *open = !*open);
     }));
+    let app = ui.clone();
+    bind("save", std::rc::Rc::new(move || crate::pages::save(&app)));
+    let app = ui.clone();
+    on_key_with(
+        "ctrl+s",
+        nsh_core::element::KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            ..Default::default()
+        },
+        move |_| {
+            if app.kit.with(|kit| kit.is_some()) {
+                crate::pages::modals::commit(&app);
+            } else {
+                crate::pages::save(&app);
+            }
+        },
+    );
     let app = ui.clone();
     bind("quit", std::rc::Rc::new(move || {
         app.quit_flag

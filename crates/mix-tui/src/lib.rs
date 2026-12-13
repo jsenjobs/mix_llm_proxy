@@ -8,6 +8,7 @@ use ratatui_core::terminal::Terminal;
 use ratatui_crossterm::CrosstermBackend;
 
 pub mod app;
+pub mod kit;
 pub mod keys;
 pub mod pages;
 pub mod state;

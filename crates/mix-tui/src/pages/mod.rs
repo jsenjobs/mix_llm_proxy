@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod logs;
 pub mod mapped_models;
+pub mod modals;
 pub mod overview;
 pub mod providers;
 pub mod settings;
@@ -17,6 +18,15 @@ use crate::app::{PAGES, Page, Ui};
 pub fn move_selection(ui: &Rc<Ui>, delta: isize) {
     let page = ui.page.get();
     let count = row_count(ui, page);
+    if count == 0 {
+        return;
+    }
+    // The logs page has as many rows as the database currently returns.
+    let count = if page == Page::Logs {
+        log_row_count(ui).min(count)
+    } else {
+        count
+    };
     if count == 0 {
         return;
     }
@@ -43,7 +53,7 @@ pub fn row_count(ui: &Rc<Ui>, page: Page) -> usize {
         Page::Models => ui.draft.with(|d| d.config.mapped_models.len()),
         Page::Agents => 4,
         Page::Settings => crate::pages::settings::ROW_COUNT,
-        Page::Logs => 0,
+        Page::Logs => crate::pages::logs::LOG_ROWS,
         Page::Overview => 0,
     }
 }
@@ -88,10 +98,40 @@ pub fn move_item(ui: &Rc<Ui>, delta: isize) {
     }
 }
 
+/// How many rows the logs list actually has right now.
+pub fn log_row_count(ui: &Rc<Ui>) -> usize {
+    let filter = ui.log_filter.get();
+    ui.gateway
+        .logs
+        .recent(crate::pages::logs::LOG_ROWS, &filter)
+        .map(|rows| rows.len())
+        .unwrap_or(0)
+}
+
+/// Open the detail modal for the log row under the cursor.
+pub fn open_log_detail(ui: &Rc<Ui>) {
+    let index = ui.selected_index(Page::Logs);
+    let filter = ui.log_filter.get();
+    let rows = ui.gateway.logs.recent(crate::pages::logs::LOG_ROWS, &filter).unwrap_or_default();
+    let Some(row) = rows.into_iter().nth(index) else {
+        return;
+    };
+    let attempts = ui.gateway.logs.attempts(&row.request_id).unwrap_or_default();
+    ui.detail.set(Some((row, attempts)));
+}
+
 /// Move the cursor to the first (`last = false`) or last row of the page.
 pub fn jump_selection(ui: &Rc<Ui>, last: bool) {
     let page = ui.page.get();
     let count = row_count(ui, page);
+    if count == 0 {
+        return;
+    }
+    let count = if page == Page::Logs {
+        log_row_count(ui).min(count)
+    } else {
+        count
+    };
     if count == 0 {
         return;
     }
@@ -252,18 +292,35 @@ pub fn probe_selected(ui: &Rc<Ui>) {
 
 /// Open the inline editor for the selected provider.
 pub fn edit_selected(ui: &Rc<Ui>) {
+    // With a modal open, the edit key's job is to save it.
+    if ui.kit.with(|kit| kit.is_some()) {
+        modals::commit(ui);
+        return;
+    }
+    if ui.detail.with(|detail| detail.is_some()) {
+        ui.detail.set(None);
+        return;
+    }
     match ui.page.get() {
         Page::Settings => {
-            crate::pages::settings::edit_selected(ui);
+            modals::edit_setting(ui);
             return;
         }
         Page::Agents => {
-            edit_agent(ui);
+            modals::edit_agent(ui);
             return;
         }
-        Page::Providers => {}
+        Page::Providers => {
+            modals::edit_provider(ui);
+            return;
+        }
+        Page::Logs => {
+            open_log_detail(ui);
+            return;
+        }
         _ => return,
     }
+    #[allow(unreachable_code)]
     if ui.editor.get().is_some() {
         commit_editor(ui);
         return;
@@ -291,6 +348,10 @@ pub fn edit_selected(ui: &Rc<Ui>) {
 
 /// Write the open editor back into the draft.
 pub fn commit_editor(ui: &Rc<Ui>) {
+    if ui.kit.with(|kit| kit.is_some()) {
+        modals::commit(ui);
+        return;
+    }
     if ui.page.get() == Page::Settings {
         crate::pages::settings::commit_editor(ui);
         return;
@@ -453,6 +514,10 @@ pub fn next_agent_field(ui: &Rc<Ui>) {
 
 /// Leave the editor without saving.
 pub fn cancel_editor(ui: &Rc<Ui>) {
+    if ui.kit.with(|kit| kit.is_some()) || ui.detail.with(|detail| detail.is_some()) {
+        modals::cancel(ui);
+        return;
+    }
     if ui.agent_editor.with(|editor| editor.is_some()) {
         ui.agent_editor.set(None);
         ui.status.set("已取消编辑".into());

@@ -4,8 +4,13 @@ use nsh_core::prelude::*;
 
 use crate::app::{BadgeTone, badge, state};
 
+/// How many log rows the list shows (and the detail cursor ranges over).
+pub const LOG_ROWS: usize = 60;
+
 pub fn logs_page() -> impl IntoElement {
     let ui = state();
+    let selected = ui.selected;
+    let page = ui.page;
     let logs_paused = ui.logs_paused;
     let log_filter = ui.log_filter;
     let tick = signal(0u32);
@@ -35,9 +40,9 @@ pub fn logs_page() -> impl IntoElement {
                 .child(
                     text(move || {
                         if logs_paused.get() {
-                            "已暂停 · space 继续"
+                            "已暂停 · space 继续 · Enter 查看详情"
                         } else {
-                            "实时 · space 暂停"
+                            "实时 · space 暂停 · Enter 查看详情"
                         }
                         .to_string()
                     })
@@ -80,8 +85,9 @@ pub fn logs_page() -> impl IntoElement {
                     )
                     .into_element();
             }
+            let cursor = selected.get().get(&page.get()).copied().unwrap_or(0);
             let mut list = view().flex_col().gap_1();
-            for row in rows.into_iter().take(60) {
+            for (i, row) in rows.into_iter().take(LOG_ROWS).enumerate() {
                 let tone = if row.status_code >= 500 {
                     BadgeTone::Warn
                 } else if row.status_code >= 400 {
@@ -89,6 +95,7 @@ pub fn logs_page() -> impl IntoElement {
                 } else {
                     BadgeTone::Good
                 };
+                let is_selected = i == cursor;
                 list = list.child(
                     view()
                         .flex_row()
@@ -97,7 +104,20 @@ pub fn logs_page() -> impl IntoElement {
                         .px_3()
                         .py_1()
                         .rounded(px(8.0))
-                        .bg(nsh_base::theme().card)
+                        .bg({
+                            let theme = nsh_base::theme();
+                            if is_selected { theme.accent } else { theme.card }
+                        })
+                        .border_1()
+                        .border_color({
+                            let theme = nsh_base::theme();
+                            if is_selected { theme.ring } else { theme.border }
+                        })
+                        .on_press(move || {
+                            selected.update(|map| {
+                                map.insert(crate::app::Page::Logs, i);
+                            });
+                        })
                         .child(badge(row.status_code.to_string(), tone))
                         .child(
                             text(row.external_model.clone())
