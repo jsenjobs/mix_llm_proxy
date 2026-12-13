@@ -10,6 +10,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("content-length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
+        if self.path.endswith("/messages"):
+            self.messages(body)
+            return
+        if self.path.endswith("/chat/completions"):
+            self.chat(body)
+            return
         if self.server.status != 200:
             payload = json.dumps(
                 {"error": {"message": "fake failure", "type": "server_error"}}
@@ -58,6 +64,110 @@ class Handler(BaseHTTPRequestHandler):
                     }
                 ],
                 "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+            }
+        ).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def messages(self, body):
+        """Anthropic Messages, both non-streaming and SSE."""
+        if self.server.status != 200:
+            payload = json.dumps(
+                {"type": "error", "error": {"type": "api_error", "message": "fake failure"}}
+            ).encode()
+            self.send_response(self.server.status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        text = {
+            "id": "msg_fake",
+            "type": "message",
+            "role": "assistant",
+            "model": body.get("model", "remote"),
+            "content": [{"type": "text", "text": "pong"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 3, "output_tokens": 1},
+        }
+        if body.get("stream"):
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.end_headers()
+            events = [
+                'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_fake","type":"message","role":"assistant","model":"remote","content":[],"usage":{"input_tokens":3,"output_tokens":0}}}\n\n',
+                'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+                'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"pong"}}\n\n',
+                'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+                'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n',
+                'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            ]
+            for event in events:
+                self.wfile.write(event.encode())
+                self.wfile.flush()
+            return
+        payload = json.dumps(text).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def chat(self, body):
+        """OpenAI Chat Completions, both non-streaming and SSE."""
+        if self.server.status != 200:
+            payload = json.dumps(
+                {"error": {"message": "fake failure", "type": "server_error"}}
+            ).encode()
+            self.send_response(self.server.status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        chunk = {
+            "id": "chatcmpl_fake",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": body.get("model", "remote"),
+            "choices": [{"index": 0, "delta": {"content": "pong"}, "finish_reason": None}],
+        }
+        finish = {
+            "id": "chatcmpl_fake",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": body.get("model", "remote"),
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        }
+        if body.get("stream"):
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.end_headers()
+            for event in [
+                "data: " + json.dumps(chunk) + "\n\n",
+                "data: " + json.dumps(finish) + "\n\n",
+                "data: [DONE]\n\n",
+            ]:
+                self.wfile.write(event.encode())
+                self.wfile.flush()
+            return
+        payload = json.dumps(
+            {
+                "id": "chatcmpl_fake",
+                "object": "chat.completion",
+                "created": 0,
+                "model": body.get("model", "remote"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "pong"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
             }
         ).encode()
         self.send_response(200)

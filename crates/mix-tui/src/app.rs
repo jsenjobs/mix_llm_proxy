@@ -51,8 +51,26 @@ pub struct Ui {
     pub editor_field: Signal<EditorField>,
     /// A settings row being edited in place (row index → text).
     pub setting_editor: Signal<Option<(usize, Signal<String>)>>,
+    /// The agent editor (enable flag, mapped models, roles).
+    pub agent_editor: Signal<Option<AgentEditor>>,
     /// The `?` help overlay is showing.
     pub help_open: Signal<bool>,
+}
+
+/// One field of the agent editor.
+#[derive(Clone, PartialEq)]
+pub struct AgentField {
+    pub label: &'static str,
+    pub value: Signal<String>,
+}
+
+/// An agent being edited in place.
+#[derive(Clone, PartialEq)]
+pub struct AgentEditor {
+    pub kind: mix_core::takeover::AgentKind,
+    pub fields: Vec<AgentField>,
+    /// Focused field index.
+    pub focus: Signal<usize>,
 }
 
 /// The provider field editor.
@@ -156,6 +174,7 @@ pub fn state() -> std::rc::Rc<Ui> {
                 editor: signal(None),
                 editor_field: signal(EditorField::Name),
                 setting_editor: signal(None),
+                agent_editor: signal(None),
                 help_open: signal(false),
                 gateway,
             })
@@ -455,7 +474,13 @@ fn install_keys() {
         move |_| crate::pages::edit_selected(&app),
     );
     let app = ui.clone();
-    bind("item.add", std::rc::Rc::new(move || crate::pages::add_provider(&app)));
+    bind("item.add", std::rc::Rc::new(move || {
+        if app.page.get() == Page::Agents {
+            crate::pages::edit_agent(&app);
+        } else {
+            crate::pages::add_provider(&app);
+        }
+    }));
     let app = ui.clone();
     bind("item.delete", std::rc::Rc::new(move || crate::pages::delete_selected(&app)));
     let app = ui.clone();
@@ -469,7 +494,13 @@ fn install_keys() {
             pass_through: true,
             ..Default::default()
         },
-        move |_| crate::pages::next_editor_field(&app),
+        move |_| {
+            if app.agent_editor.with(|editor| editor.is_some()) {
+                crate::pages::next_agent_field(&app);
+            } else {
+                crate::pages::next_editor_field(&app);
+            }
+        },
     );
     let app = ui.clone();
     on_key_with(

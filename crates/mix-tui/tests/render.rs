@@ -201,17 +201,74 @@ fn provider_list_shows_health_and_usage() {
 }
 
 #[test]
-fn claude_agent_is_display_only() {
+fn agents_page_lists_all_four_agents() {
     let dir = tempfile::tempdir().unwrap();
     let (mut view, _rx, mut terminal) = surface(dir.path());
     draw_until(&mut view, &mut terminal, "Agent");
     press(&mut view, "pagedown");
     press(&mut view, "pagedown");
     press(&mut view, "pagedown");
-    let contents = squeeze(&draw_until(&mut view, &mut terminal, "不代理"));
-    assert!(contents.contains("claude"));
-    // No file under a claude home was created by rendering.
+    let contents = squeeze(&draw_until(&mut view, &mut terminal, "opencode"));
+    for agent in ["codex", "claude", "opencode", "dsh"] {
+        assert!(contents.contains(agent), "missing {agent}: {contents}");
+    }
+    // Rendering (or opening the editor) writes nothing on its own.
     assert!(!dir.path().join(".claude").exists());
+    assert!(!dir.path().join(".codex").exists());
+}
+
+#[test]
+fn agent_editor_edits_the_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut view, _rx, mut terminal) = surface(dir.path());
+    draw_until(&mut view, &mut terminal, "Agent");
+    press(&mut view, "pagedown");
+    press(&mut view, "pagedown");
+    press(&mut view, "pagedown");
+    draw_until(&mut view, &mut terminal, "opencode");
+    // The cursor starts on codex; Enter opens its editor.
+    press(&mut view, "enter");
+    let contents = squeeze(&draw_until(&mut view, &mut terminal, "编辑codex"));
+    assert!(contents.contains("开启代理"), "{contents}");
+    // The enable field is focused: clear "true" and type "false".
+    for _ in 0..4 {
+        press(&mut view, "backspace");
+        for _ in 0..4 {
+            terminal.draw(|frame| view.render(frame, frame.area())).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    for c in ["f", "a", "l", "s", "e"] {
+        press(&mut view, c);
+        for _ in 0..4 {
+            terminal.draw(|frame| view.render(frame, frame.area())).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    press(&mut view, "enter");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        terminal.draw(|frame| view.render(frame, frame.area())).unwrap();
+        let buffer = terminal.backend().buffer();
+        let contents: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        if squeeze(&contents).contains("保存键") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "agent commit missing: {contents}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The card now reads 代理已关闭 (the fixture enabled codex).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        terminal.draw(|frame| view.render(frame, frame.area())).unwrap();
+        let buffer = terminal.backend().buffer();
+        let contents: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        if squeeze(&contents).contains("代理已关闭") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "draft not applied: {contents}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]

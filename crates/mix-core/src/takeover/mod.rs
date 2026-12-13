@@ -1,11 +1,13 @@
 //! Agent configuration takeover: write, restore and check managed config.
 //!
 //! Only the user opening an agent's proxy switch or pressing apply writes a
-//! file. Claude is never written.
+//! file; every write is preceded by a backup the revert restores.
 
 pub mod backup;
+pub mod claude;
 pub mod codex;
 pub mod dsh;
+pub mod opencode;
 
 use std::path::{Path, PathBuf};
 
@@ -21,6 +23,7 @@ pub enum AgentKind {
     Codex,
     Dsh,
     Claude,
+    Opencode,
 }
 
 impl AgentKind {
@@ -29,6 +32,7 @@ impl AgentKind {
             AgentKind::Codex => "codex",
             AgentKind::Dsh => "dsh",
             AgentKind::Claude => "claude",
+            AgentKind::Opencode => "opencode",
         }
     }
 }
@@ -46,7 +50,7 @@ pub enum TakeoverStatus {
     Conflict(String),
     /// The agent's config files are not present.
     NotInstalled,
-    /// This agent is never taken over (claude).
+    /// This agent is never taken over.
     NotSupported,
 }
 
@@ -73,8 +77,6 @@ pub enum TakeoverError {
     Yaml(String),
     #[error("json: {0}")]
     Json(String),
-    #[error("this agent is never taken over")]
-    ClaudeNotSupported,
     #[error("conflict: {0}")]
     Conflict(String),
 }
@@ -117,6 +119,37 @@ impl TakeoverPaths {
         self.home.join(".dsh-tui").join("model.json")
     }
 
+    /// opencode reads `~/.config/opencode/opencode.json` (or whatever
+    /// `OPENCODE_CONFIG_DIR` points at).
+    pub fn opencode_config(&self) -> PathBuf {
+        if let Ok(dir) = std::env::var("OPENCODE_CONFIG_DIR")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("opencode.json");
+        }
+        self.config_dir().join("opencode").join("opencode.json")
+    }
+
+    /// `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`).
+    pub fn claude_settings(&self) -> PathBuf {
+        if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("settings.json");
+        }
+        self.home.join(".claude").join("settings.json")
+    }
+
+    /// The XDG config directory (`~/.config`).
+    fn config_dir(&self) -> PathBuf {
+        if let Ok(dir) = std::env::var("XDG_CONFIG_HOME")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir);
+        }
+        self.home.join(".config")
+    }
+
     pub fn backups(&self) -> PathBuf {
         self.state.join("backups")
     }
@@ -153,25 +186,28 @@ pub fn status_all(paths: &TakeoverPaths, config: &Config) -> Vec<(AgentKind, Tak
     vec![
         (AgentKind::Codex, codex::status(paths, config)),
         (AgentKind::Dsh, dsh::status(paths, config)),
-        (AgentKind::Claude, TakeoverStatus::NotSupported),
+        (AgentKind::Claude, claude::status(paths, config)),
+        (AgentKind::Opencode, opencode::status(paths, config)),
     ]
 }
 
-/// Write one agent's managed configuration. Refuses claude.
+/// Write one agent's managed configuration.
 pub fn apply(paths: &TakeoverPaths, config: &Config, kind: AgentKind) -> Result<(), TakeoverError> {
     match kind {
         AgentKind::Codex => codex::apply(paths, config),
         AgentKind::Dsh => dsh::apply(paths, config),
-        AgentKind::Claude => Err(TakeoverError::ClaudeNotSupported),
+        AgentKind::Claude => claude::apply(paths, config),
+        AgentKind::Opencode => opencode::apply(paths, config),
     }
 }
 
-/// Restore one agent's most recent backup. Refuses claude.
+/// Restore one agent's most recent backup.
 pub fn revert(paths: &TakeoverPaths, kind: AgentKind) -> Result<(), TakeoverError> {
     match kind {
         AgentKind::Codex => codex::revert(paths),
         AgentKind::Dsh => dsh::revert(paths),
-        AgentKind::Claude => Err(TakeoverError::ClaudeNotSupported),
+        AgentKind::Claude => claude::revert(paths),
+        AgentKind::Opencode => opencode::revert(paths),
     }
 }
 

@@ -9,7 +9,7 @@
 - **故障转移**：默认按状态码（408/429/500/502/503/504）与传输/首字节超时；401/403 可配；也可写 Rhai 脚本按响应内容判断。
 - **熔断**：连续失败或错误率超阈值 → 冷却 → 半开探测；全链冷却时直接返回归一化 503，不空打上游。
 - **流式**：首个内容事件前可转移；一旦提交只透传，错误以 SSE 事件收尾。
-- **Agent 接管**：codex 与 dsh 可一键写入/还原配置（先备份）；只有开启代理并点应用才写文件。**claude 永不写入**。
+- **Agent 接管**：codex、claude、opencode、dsh 都可一键写入/还原配置（先备份）；只有开启代理并点应用才写文件。
 - **日志**：SQLite（requests + attempts），TUI 实时查看、过滤、看每次尝试。
 - **TUI**：nsh（Native Shell）渲染在终端上；快捷键内置 `traditional` 与 `vim` 两套，可逐项覆盖。
 
@@ -113,7 +113,13 @@ TUI 的 Agent 页应用 dsh 会写三处：profile 的 `cordis.patch.yml`（rout
 
 ### claude
 
-**不代理 Claude。** 本工具不会读写 `~/.claude/`，界面上 claude 只有只读展示。
+TUI 的 Agent 页应用 claude 只改 `~/.claude/settings.json` 的 `env` 块：`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN` 和 `ANTHROPIC_DEFAULT_{SONNET,OPUS,FABLE,HAIKU}_MODEL`。其它键原样保留，写入前备份，还原时恢复原文件。
+
+注意：**正在运行的 Claude Code 不会重读配置**，新配置对下次启动的 Claude 生效。本工具自身绝不读写运行中 Claude 的会话。
+
+### opencode
+
+TUI 的 Agent 页应用 opencode 会在 `~/.config/opencode/opencode.json`（或 `$OPENCODE_CONFIG_DIR` 指向的目录）加一个 `mix-llm-proxy` provider（`@ai-sdk/openai-compatible`，baseURL 指向本服务），并把默认 `model` 设为 `mix-llm-proxy/<映射模型>`。你自己的 provider 保持不动。
 
 ## 故障转移语义
 
@@ -134,9 +140,12 @@ cargo test --workspace          # 单元 + 集成（假上游，无网络）
 bash scripts/e2e-codex.sh success   # codex 端到端（临时 CODEX_HOME）
 bash scripts/e2e-codex.sh failover
 bash scripts/e2e-codex.sh all-fail
+bash scripts/e2e-claude.sh          # claude 端到端（临时 CLAUDE_CONFIG_DIR，不碰真实配置）
+bash scripts/e2e-opencode.sh        # opencode 端到端（临时 OPENCODE_CONFIG_DIR）
+bash scripts/e2e-dsh.sh             # dsh 端到端（临时 DSH_HOME）
 ```
 
-E2E 全部使用临时目录与本地假上游；不会接触真实的 `~/.codex`、`~/.dsh`、`~/.claude` 或 cc-switch。
+E2E 全部使用临时目录与本地假上游；不会接触真实的 `~/.codex`、`~/.dsh`、`~/.config/opencode`、`~/.claude` 或 cc-switch。Claude 的接管测试只在临时 HOME 里跑，不碰真实配置。
 
 ## 设计文档
 

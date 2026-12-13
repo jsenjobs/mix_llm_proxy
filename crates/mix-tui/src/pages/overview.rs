@@ -16,7 +16,6 @@ pub fn overview_page() -> impl IntoElement {
     let failover_gateway = gateway.clone();
     let first_token_gateway = gateway.clone();
     let agents_gateway = gateway.clone();
-    let codex_gateway = gateway.clone();
     let errors_gateway = gateway.clone();
     // Refresh the visible statistics twice a second.
     set_interval(std::time::Duration::from_millis(500), move || {
@@ -127,49 +126,31 @@ pub fn overview_page() -> impl IntoElement {
                 .border_1()
                 .border_color(nsh_base::theme().border)
                 .child(section("Agent 代理"))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            text(move || {
-                                let takeover = takeover_signal.get();
-                                let config = agents_gateway.config.load();
-                                let status = takeover.get("codex").cloned().unwrap_or_else(|| {
-                                    if config.agents.codex.enabled {
-                                        "待应用".into()
-                                    } else {
-                                        "未开启".into()
-                                    }
-                                });
-                                format!("codex：{status}")
-                            })
-                            .text_size(px(13.0))
-                            .text_color(nsh_base::theme().foreground),
-                        )
-                        .child(
-                            text(move || {
-                                let takeover = takeover_signal.get();
-                                let config = codex_gateway.config.load();
-                                let status = takeover.get("dsh").cloned().unwrap_or_else(|| {
-                                    if config.agents.dsh.enabled {
-                                        "待应用".into()
-                                    } else {
-                                        "未开启".into()
-                                    }
-                                });
-                                format!("dsh：{status}")
-                            })
-                            .text_size(px(13.0))
-                            .text_color(nsh_base::theme().foreground),
-                        )
-                        .child(
-                            text("claude：不代理")
+                .child(dynamic(move || {
+                    let takeover = takeover_signal.get();
+                    let config = agents_gateway.config.load();
+                    let mut row = view().flex_row().items_center().gap_3();
+                    for (kind, agent) in [
+                        ("codex", &config.agents.codex),
+                        ("claude", &config.agents.claude),
+                        ("opencode", &config.agents.opencode),
+                        ("dsh", &config.agents.dsh),
+                    ] {
+                        let status = takeover.get(kind).cloned().unwrap_or_else(|| {
+                            if agent.enabled {
+                                "待应用".into()
+                            } else {
+                                "未开启".into()
+                            }
+                        });
+                        row = row.child(
+                            text(format!("{kind}：{status}"))
                                 .text_size(px(13.0))
-                                .text_color(nsh_base::theme().muted_foreground),
-                        ),
-                ),
+                                .text_color(nsh_base::theme().foreground),
+                        );
+                    }
+                    row.into_element()
+                })),
         )
         .child(
             view()

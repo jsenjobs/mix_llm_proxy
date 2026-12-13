@@ -41,7 +41,7 @@ pub fn row_count(ui: &Rc<Ui>, page: Page) -> usize {
     match page {
         Page::Providers => ui.draft.with(|d| d.config.providers.len()),
         Page::Models => ui.draft.with(|d| d.config.mapped_models.len()),
-        Page::Agents => 2,
+        Page::Agents => 4,
         Page::Settings => crate::pages::settings::ROW_COUNT,
         Page::Logs => 0,
         Page::Overview => 0,
@@ -257,6 +257,10 @@ pub fn edit_selected(ui: &Rc<Ui>) {
             crate::pages::settings::edit_selected(ui);
             return;
         }
+        Page::Agents => {
+            edit_agent(ui);
+            return;
+        }
         Page::Providers => {}
         _ => return,
     }
@@ -291,6 +295,10 @@ pub fn commit_editor(ui: &Rc<Ui>) {
         crate::pages::settings::commit_editor(ui);
         return;
     }
+    if ui.page.get() == Page::Agents {
+        commit_agent_editor(ui);
+        return;
+    }
     let Some(editor) = ui.editor.get() else {
         return;
     };
@@ -314,8 +322,142 @@ pub fn commit_editor(ui: &Rc<Ui>) {
     ui.status.set(format!("{new_name} 已修改，按保存键写入配置"));
 }
 
+/// Open the selected agent for editing: enable flag, mapped models, roles.
+pub fn edit_agent(ui: &Rc<Ui>) {
+    if ui.page.get() != Page::Agents {
+        return;
+    }
+    if ui.agent_editor.with(|editor| editor.is_some()) {
+        commit_agent_editor(ui);
+        return;
+    }
+    let kind = selected_agent(ui);
+    let config = ui.draft.with(|draft| draft.config.clone());
+    let agent = match kind {
+        mix_core::takeover::AgentKind::Codex => &config.agents.codex,
+        mix_core::takeover::AgentKind::Dsh => &config.agents.dsh,
+        mix_core::takeover::AgentKind::Claude => &config.agents.claude,
+        mix_core::takeover::AgentKind::Opencode => &config.agents.opencode,
+    };
+    let role_names: &[&str] = match kind {
+        mix_core::takeover::AgentKind::Claude => &["sonnet", "opus", "fable", "haiku"],
+        _ => &["default"],
+    };
+    let mut fields = vec![crate::app::AgentField {
+        label: "开启代理（true/false）",
+        value: signal(if agent.enabled { "true" } else { "false" }.to_string()),
+    }];
+    fields.push(crate::app::AgentField {
+        label: "映射模型（逗号分隔）",
+        value: signal(agent.mapped_models.join(", ")),
+    });
+    for role in role_names {
+        fields.push(crate::app::AgentField {
+            label: match *role {
+                "default" => "默认角色模型",
+                "sonnet" => "sonnet 角色模型",
+                "opus" => "opus 角色模型",
+                "fable" => "fable 角色模型",
+                _ => "haiku 角色模型",
+            },
+            value: signal(agent.roles.get(*role).cloned().unwrap_or_default()),
+        });
+    }
+    ui.agent_editor.set(Some(crate::app::AgentEditor {
+        kind,
+        fields,
+        focus: signal(0),
+    }));
+    ui.status.set(format!(
+        "编辑 {}：Tab 切换字段，Enter 保存到草稿，Esc 取消",
+        kind.key()
+    ));
+}
+
+/// Write the agent editor back into the draft.
+pub fn commit_agent_editor(ui: &Rc<Ui>) {
+    let Some(editor) = ui.agent_editor.get() else {
+        return;
+    };
+    let enabled_text = editor
+        .fields
+        .first()
+        .map(|field| field.value.get())
+        .unwrap_or_default();
+    let enabled = match enabled_text.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "开" | "yes" | "on" => true,
+        "false" | "0" | "关" | "no" | "off" | "" => false,
+        other => {
+            ui.status.set(format!(
+                "{}：开启代理只接受 true 或 false（收到 `{other}`）",
+                editor.kind.key()
+            ));
+            return;
+        }
+    };
+    let models: Vec<String> = editor
+        .fields
+        .get(1)
+        .map(|field| {
+            field
+                .value
+                .get()
+                .split([',', '，'])
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let role_fields = &editor.fields[2.min(editor.fields.len())..];
+    let roles: std::collections::BTreeMap<String, String> = role_fields
+        .iter()
+        .filter_map(|field| {
+            let role = match field.label {
+                "默认角色模型" => "default",
+                "sonnet 角色模型" => "sonnet",
+                "opus 角色模型" => "opus",
+                "fable 角色模型" => "fable",
+                "haiku 角色模型" => "haiku",
+                _ => return None,
+            };
+            let value = field.value.get().trim().to_string();
+            (!value.is_empty()).then(|| (role.to_string(), value))
+        })
+        .collect();
+    ui.draft.update(|draft| {
+        let agent = match editor.kind {
+            mix_core::takeover::AgentKind::Codex => &mut draft.config.agents.codex,
+            mix_core::takeover::AgentKind::Dsh => &mut draft.config.agents.dsh,
+            mix_core::takeover::AgentKind::Claude => &mut draft.config.agents.claude,
+            mix_core::takeover::AgentKind::Opencode => &mut draft.config.agents.opencode,
+        };
+        agent.enabled = enabled;
+        agent.mapped_models = models;
+        agent.roles = roles;
+        draft.dirty = true;
+    });
+    ui.agent_editor.set(None);
+    ui.status
+        .set(format!("{} 已修改，按保存键写入配置", editor.kind.key()));
+}
+
+/// Move the agent editor's focus to the next field.
+pub fn next_agent_field(ui: &Rc<Ui>) {
+    let Some(editor) = ui.agent_editor.get() else {
+        return;
+    };
+    let count = editor.fields.len().max(1);
+    editor.focus.update(|focus| *focus = (*focus + 1) % count);
+}
+
 /// Leave the editor without saving.
 pub fn cancel_editor(ui: &Rc<Ui>) {
+    if ui.agent_editor.with(|editor| editor.is_some()) {
+        ui.agent_editor.set(None);
+        ui.status.set("已取消编辑".into());
+        return;
+    }
     if ui.setting_editor.with(|editor| editor.is_some()) {
         ui.setting_editor.set(None);
         ui.status.set("已取消编辑".into());
@@ -337,12 +479,10 @@ pub fn next_editor_field(ui: &Rc<Ui>) {
     ui.editor_field.set(next);
 }
 
-/// The agent the Agent page's cursor points at (only codex and dsh act).
+/// The agent the Agent page's cursor points at, in the page's own order.
 pub fn selected_agent(ui: &Rc<Ui>) -> mix_core::takeover::AgentKind {
-    match ui.selected_index(Page::Agents) {
-        1 => mix_core::takeover::AgentKind::Dsh,
-        _ => mix_core::takeover::AgentKind::Codex,
-    }
+    let index = ui.selected_index(Page::Agents);
+    agents::AGENT_ORDER[index.min(agents::AGENT_ORDER.len() - 1)]
 }
 
 /// Recompute every agent's takeover status for display.

@@ -27,7 +27,7 @@ experimental_bearer_token = \"{token}\"\n\
 /// The textual content after applying our management, or a conflict.
 fn managed_document(original: &str, config: &Config) -> Result<String, TakeoverError> {
     // Strip a previous managed block first so the result is idempotent.
-    let mut text: String = original
+    let text: String = original
         .lines()
         .scan(false, |inside, line| {
             if line.trim() == BEGIN {

@@ -162,6 +162,7 @@ pub struct AgentsConfig {
     pub codex: AgentConfig,
     pub dsh: AgentConfig,
     pub claude: AgentConfig,
+    pub opencode: AgentConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -170,7 +171,7 @@ pub struct AgentConfig {
     pub enabled: bool,
     pub mapped_models: Vec<String>,
     /// Logical role → exposed model id. codex: `default`; dsh: `default`;
-    /// claude: `sonnet`/`opus`/`fable`/`haiku` (display only).
+    /// opencode: `default`; claude: `sonnet`/`opus`/`fable`/`haiku`.
     pub roles: BTreeMap<String, String>,
     /// dsh profiles the takeover writes (default `["tui"]`).
     pub profiles: Vec<String>,
@@ -349,6 +350,7 @@ impl Config {
             ("codex", &self.agents.codex),
             ("dsh", &self.agents.dsh),
             ("claude", &self.agents.claude),
+            ("opencode", &self.agents.opencode),
         ] {
             if !cfg.enabled {
                 continue;
@@ -366,6 +368,34 @@ impl Config {
                     errors.push(ValidationError::new(
                         format!("agents.{agent}.roles.{role}"),
                         format!("`{model}` is not one of this agent's mapped_models"),
+                    ));
+                }
+            }
+        }
+        // These agents always speak one protocol: Claude Code the messages
+        // API, opencode's openai-compatible adapter the chat API. An enabled
+        // one with no chain for that protocol would expose a model that
+        // returns 400 the moment the client asks.
+        for (agent, cfg, protocol) in [
+            ("claude", &self.agents.claude, Protocol::Messages),
+            ("opencode", &self.agents.opencode, Protocol::Chat),
+        ] {
+            if !cfg.enabled {
+                continue;
+            }
+            for model in &cfg.mapped_models {
+                let has_chain = self
+                    .mapped_models
+                    .get(model)
+                    .is_some_and(|mapped| !mapped.chain(protocol).is_empty());
+                if !has_chain {
+                    errors.push(ValidationError::new(
+                        format!("agents.{agent}.mapped_models"),
+                        format!(
+                            "`{model}` has no {} chain (this agent only speaks {})",
+                            protocol.key(),
+                            protocol.key()
+                        ),
                     ));
                 }
             }

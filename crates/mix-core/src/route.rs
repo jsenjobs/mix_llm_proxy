@@ -23,7 +23,12 @@ pub fn normalize_model_id(raw: &str) -> &str {
 /// Every model exposed by at least one enabled agent.
 pub fn exposed_models(cfg: &Config) -> BTreeSet<String> {
     let mut set = BTreeSet::new();
-    for agent in [&cfg.agents.codex, &cfg.agents.dsh, &cfg.agents.claude] {
+    for agent in [
+        &cfg.agents.codex,
+        &cfg.agents.dsh,
+        &cfg.agents.claude,
+        &cfg.agents.opencode,
+    ] {
         if !agent.enabled {
             continue;
         }

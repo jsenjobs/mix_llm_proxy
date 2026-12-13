@@ -12,6 +12,8 @@ fn setup() -> (tempfile::TempDir, TakeoverPaths, Config) {
     fs::create_dir_all(home.join(".codex")).unwrap();
     fs::create_dir_all(home.join(".dsh/profiles/tui")).unwrap();
     fs::create_dir_all(home.join(".dsh-tui")).unwrap();
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir_all(home.join(".config/opencode")).unwrap();
     let paths = TakeoverPaths {
         home: home.clone(),
         state: dir.path().join("state"),
@@ -38,6 +40,28 @@ fn setup() -> (tempfile::TempDir, TakeoverPaths, Config) {
         ..Default::default()
     };
     config.agents.dsh = AgentConfig {
+        enabled: true,
+        mapped_models: vec!["m".into()],
+        roles: [("default".to_string(), "m".to_string())].into_iter().collect(),
+        ..Default::default()
+    };
+    // claude and opencode speak messages; give the model a messages chain.
+    let mut messages = MappedModel::default();
+    messages.messages = vec![Target {
+        provider: "p".into(),
+        model: "remote".into(),
+    }];
+    messages.context_window = Some(1_000_000);
+    config.mapped_models.insert("m".into(), messages);
+    config.agents.claude = AgentConfig {
+        enabled: true,
+        mapped_models: vec!["m".into()],
+        roles: [("sonnet".to_string(), "m".to_string())]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    config.agents.opencode = AgentConfig {
         enabled: true,
         mapped_models: vec!["m".into()],
         roles: [("default".to_string(), "m".to_string())].into_iter().collect(),
@@ -100,13 +124,91 @@ fn codex_revert_restores_previous_bytes() {
 }
 
 #[test]
-fn claude_apply_is_refused_and_writes_nothing() {
-    let (dir, paths, config) = setup();
-    let claude_home = paths.home.join(".claude");
-    let error = takeover::apply(&paths, &config, AgentKind::Claude).unwrap_err();
-    assert!(error.to_string().contains("never taken over"));
-    assert!(!claude_home.exists());
-    assert!(!dir.path().join("state/backups").exists() || fs::read_dir(dir.path().join("state/backups")).unwrap().next().is_none());
+fn claude_apply_edits_only_the_env_block_and_revert_restores() {
+    let (_dir, paths, config) = setup();
+    let file = paths.claude_settings();
+    let original = r#"{
+  "hooks": { "PreToolUse": [] },
+  "env": { "TZ": "UTC", "ANTHROPIC_BASE_URL": "http://127.0.0.1:15721" }
+}"#;
+    fs::write(&file, original).unwrap();
+    takeover::apply(&paths, &config, AgentKind::Claude).unwrap();
+    let applied: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(applied["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:15722");
+    assert_eq!(applied["env"]["ANTHROPIC_AUTH_TOKEN"], "PROXY_MANAGED");
+    // The configured sonnet role wins; the rest fall back to the single
+    // mapped model, so every built-in role is routed.
+    assert_eq!(applied["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"], "m");
+    assert_eq!(applied["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "m");
+    assert_eq!(applied["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "m");
+    // Values we do not own survive untouched.
+    assert_eq!(applied["env"]["TZ"], "UTC");
+    assert!(applied["hooks"]["PreToolUse"].is_array());
+    assert_eq!(
+        takeover::status_all(&paths, &config)
+            .iter()
+            .find(|(k, _)| *k == AgentKind::Claude)
+            .unwrap()
+            .1,
+        TakeoverStatus::Applied
+    );
+    // A hand edit that points elsewhere reads as drift, not applied.
+    let drifted = fs::read_to_string(&file).unwrap().replace("15722", "9999");
+    fs::write(&file, drifted).unwrap();
+    assert_eq!(
+        takeover::status_all(&paths, &config)
+            .iter()
+            .find(|(k, _)| *k == AgentKind::Claude)
+            .unwrap()
+            .1,
+        TakeoverStatus::Drifted
+    );
+    takeover::revert(&paths, AgentKind::Claude).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+}
+
+#[test]
+fn claude_apply_is_idempotent() {
+    let (_dir, paths, config) = setup();
+    let file = paths.claude_settings();
+    fs::write(&file, "{}").unwrap();
+    takeover::apply(&paths, &config, AgentKind::Claude).unwrap();
+    let first = fs::read_to_string(&file).unwrap();
+    takeover::apply(&paths, &config, AgentKind::Claude).unwrap();
+    assert_eq!(first, fs::read_to_string(&file).unwrap());
+}
+
+#[test]
+fn opencode_apply_adds_a_provider_and_selects_its_model() {
+    let (_dir, paths, config) = setup();
+    let file = paths.opencode_config();
+    let original = r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": { "mine": { "npm": "@ai-sdk/openai-compatible", "options": { "baseURL": "https://mine" } } }
+}"#;
+    fs::write(&file, original).unwrap();
+    takeover::apply(&paths, &config, AgentKind::Opencode).unwrap();
+    let applied: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let ours = &applied["provider"]["mix-llm-proxy"];
+    assert_eq!(ours["npm"], "@ai-sdk/openai-compatible");
+    assert_eq!(ours["options"]["baseURL"], "http://127.0.0.1:15722/v1");
+    assert_eq!(ours["options"]["apiKey"], "PROXY_MANAGED");
+    assert!(ours["models"]["m"].is_object(), "{applied}");
+    assert_eq!(applied["model"], "mix-llm-proxy/m");
+    // The user's own provider stays.
+    assert_eq!(applied["provider"]["mine"]["options"]["baseURL"], "https://mine");
+    assert_eq!(
+        takeover::status_all(&paths, &config)
+            .iter()
+            .find(|(k, _)| *k == AgentKind::Opencode)
+            .unwrap()
+            .1,
+        TakeoverStatus::Applied
+    );
+    takeover::revert(&paths, AgentKind::Opencode).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
 }
 
 #[test]
