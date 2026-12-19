@@ -701,7 +701,7 @@ fn harness_defaults_include_claude_and_desktop_with_fixed_roles() {
     press(&mut view, "4");
     wait_until(&mut view, &mut terminal, "Harness配置");
     press(&mut view, "right");
-    wait_until(&mut view, &mut terminal, "焦点：页面列表");
+    draw_until(&mut view, &mut terminal, "焦点：页面列表");
     // Claude Code is listed even when its stored profile list was empty.
     let top = squeeze(&draw_until(&mut view, &mut terminal, "claude/default"));
     assert!(has(&top, "claude/default"), "missing claude/default: {top}");
@@ -711,7 +711,7 @@ fn harness_defaults_include_claude_and_desktop_with_fixed_roles() {
         press(&mut view, "down");
     }
     press(&mut view, "right");
-    wait_until(&mut view, &mut terminal, "焦点：详情");
+    draw_until(&mut view, &mut terminal, "焦点：详情");
     press(&mut view, "enter");
     let desktop = wait_until(&mut view, &mut terminal, "Esc");
     for label in [
@@ -741,11 +741,11 @@ fn harness_defaults_include_claude_and_desktop_with_fixed_roles() {
     press(&mut view, "4");
     wait_until(&mut view, &mut terminal, "Harness配置");
     press(&mut view, "right");
-    wait_until(&mut view, &mut terminal, "焦点：页面列表");
+    draw_until(&mut view, &mut terminal, "焦点：页面列表");
     press(&mut view, "home");
     press(&mut view, "down");
     press(&mut view, "right");
-    wait_until(&mut view, &mut terminal, "焦点：详情");
+    draw_until(&mut view, &mut terminal, "焦点：详情");
     press(&mut view, "enter");
     let claude = wait_until(&mut view, &mut terminal, "Esc");
     for label in [
@@ -786,9 +786,9 @@ fn harness_model_chooser_shows_only_selected_models() {
     press(&mut view, "4");
     wait_until(&mut view, &mut terminal, "Harness配置");
     press(&mut view, "right");
-    wait_until(&mut view, &mut terminal, "焦点：页面列表");
+    draw_until(&mut view, &mut terminal, "焦点：页面列表");
     press(&mut view, "right");
-    wait_until(&mut view, &mut terminal, "焦点：详情");
+    draw_until(&mut view, &mut terminal, "焦点：详情");
     press(&mut view, "enter");
     let form = wait_until(&mut view, &mut terminal, "Esc");
     assert!(squashed_contains(&form, "选择映射模型"), "{form}");
@@ -1732,9 +1732,9 @@ fn vim_hints_pair_jk_and_save_key_is_s() {
     press(&mut view, "4");
     draw_until(&mut view, &mut terminal, "Harness配置");
     press(&mut view, "l");
-    wait_until(&mut view, &mut terminal, "焦点：页面列表");
+    draw_until(&mut view, &mut terminal, "焦点：页面列表");
     press(&mut view, "l");
-    wait_until(&mut view, &mut terminal, "焦点：详情");
+    draw_until(&mut view, &mut terminal, "焦点：详情");
     press(&mut view, "enter");
     let form = wait_until(&mut view, &mut terminal, "Esc");
     assert!(form.contains("s保存"), "{form}");
@@ -1985,9 +1985,31 @@ fn selection_marks_only_active_pane_and_ancestors_with_distinct_styles() {
     assert!(parent.is_empty(), "inactive panes marked rows: {parent:?}");
     let sidebar_x = active[0].0;
 
+    // Selection markers are the durable pane indicator; focus status text is
+    // transient and can be garbled by wide-glyph debris in the test buffer.
+    let wait_markers = |view: &mut AppView,
+                        terminal: &mut Terminal<TestBackend>,
+                        active_count: usize,
+                        parent_count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            terminal
+                .draw(|frame| view.render(frame, frame.area()))
+                .unwrap();
+            let (active, parent) = selection_markers(terminal);
+            if active.len() == active_count && parent.len() == parent_count {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "markers did not reach active={active_count} parent={parent_count}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
     press(&mut view, "right");
-    wait_until(&mut view, &mut terminal, "焦点：页面列表");
-    settle(&mut view, &mut terminal);
+    wait_markers(&mut view, &mut terminal, 1, 1);
     let (active, parent) = selection_markers(&terminal);
     assert_eq!(active.len(), 1, "list active marker: {active:?}");
     assert_eq!(parent.len(), 1, "sidebar parent marker: {parent:?}");
@@ -1997,8 +2019,7 @@ fn selection_marks_only_active_pane_and_ancestors_with_distinct_styles() {
     assert!(list_x > sidebar_x);
 
     press(&mut view, "right");
-    wait_until(&mut view, &mut terminal, "焦点：详情");
-    settle(&mut view, &mut terminal);
+    wait_markers(&mut view, &mut terminal, 1, 2);
     let (active, parent) = selection_markers(&terminal);
     assert_eq!(active.len(), 1, "chain active marker: {active:?}");
     assert_eq!(
@@ -2011,8 +2032,7 @@ fn selection_marks_only_active_pane_and_ancestors_with_distinct_styles() {
     assert!(parent.iter().all(|cell| cell.2 != active[0].2));
 
     press(&mut view, "left");
-    wait_until(&mut view, &mut terminal, "焦点：页面列表");
-    settle(&mut view, &mut terminal);
+    wait_markers(&mut view, &mut terminal, 1, 1);
     let (active, parent) = selection_markers(&terminal);
     assert_eq!(active.len(), 1, "list active marker: {active:?}");
     assert_eq!(parent.len(), 1, "sidebar parent marker: {parent:?}");
@@ -2021,8 +2041,7 @@ fn selection_marks_only_active_pane_and_ancestors_with_distinct_styles() {
     assert_ne!(active[0].2, parent[0].2);
 
     press(&mut view, "left");
-    wait_until(&mut view, &mut terminal, "焦点：左侧菜单");
-    settle(&mut view, &mut terminal);
+    wait_markers(&mut view, &mut terminal, 1, 0);
     let (active, parent) = selection_markers(&terminal);
     assert_eq!(active.len(), 1, "sidebar active marker: {active:?}");
     assert!(parent.is_empty(), "inactive list marked rows: {parent:?}");
