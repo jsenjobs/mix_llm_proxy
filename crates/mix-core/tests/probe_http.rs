@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use axum::routing::{get, post};
 use mix_core::config::Provider;
-use mix_core::probe::{probe_provider, ProbeReport};
+use mix_core::probe::{ProbeReport, probe_provider};
 use mix_core::protocol::Protocol;
 
 async fn serve(router: axum::Router) -> std::net::SocketAddr {
@@ -32,9 +32,17 @@ async fn full_upstream() -> std::net::SocketAddr {
 }
 
 async fn partial_upstream() -> std::net::SocketAddr {
-    serve(axum::Router::new()
-        .route("/chat/completions", post(|| async { axum::http::StatusCode::BAD_REQUEST }))
-        .route("/models", get(|| async { axum::http::StatusCode::UNAUTHORIZED })))
+    serve(
+        axum::Router::new()
+            .route(
+                "/chat/completions",
+                post(|| async { axum::http::StatusCode::BAD_REQUEST }),
+            )
+            .route(
+                "/models",
+                get(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+            ),
+    )
     .await
 }
 
@@ -55,11 +63,17 @@ async fn detects_all_protocols_and_models() {
     let addr = full_upstream().await;
     let client = reqwest::Client::new();
     let report: ProbeReport = probe_provider(&provider(&format!("http://{addr}")), &client).await;
-    assert_eq!(report.protocols, protocols(&[Protocol::Messages, Protocol::Responses, Protocol::Chat]));
+    assert_eq!(
+        report.protocols,
+        protocols(&[Protocol::Messages, Protocol::Responses, Protocol::Chat])
+    );
     assert_eq!(report.models.len(), 2);
     assert_eq!(report.models[0].id, "alpha");
     assert_eq!(report.models[0].context_window, Some(1000));
-    assert_eq!(report.models[0].protocols, Some(protocols(&[Protocol::Messages])));
+    assert_eq!(
+        report.models[0].protocols,
+        Some(protocols(&[Protocol::Messages]))
+    );
     assert!(report.models_error.is_none());
 }
 
@@ -91,8 +105,16 @@ async fn detects_usage_endpoint_and_parses_windows() {
     let client = reqwest::Client::new();
     let report = probe_provider(&provider(&format!("http://{addr}")), &client).await;
     let usage = report.usage.expect("usage detected");
-    assert!(usage.lines.iter().any(|l| l.contains("rolling 12%")), "{:?}", usage.lines);
-    assert!(usage.lines.iter().any(|l| l.contains("weekly 91%")), "{:?}", usage.lines);
+    assert!(
+        usage.lines.iter().any(|l| l.contains("rolling 12%")),
+        "{:?}",
+        usage.lines
+    );
+    assert!(
+        usage.lines.iter().any(|l| l.contains("weekly 91%")),
+        "{:?}",
+        usage.lines
+    );
     assert_eq!(usage.resets_at_ms, Some(1797129805305));
 }
 

@@ -76,7 +76,8 @@ pub fn restore(state: &Path, agent: &str, file: &Path) -> Result<bool, TakeoverE
     let Some(latest) = candidates.pop() else {
         return Ok(false);
     };
-    let absent_marker = latest.with_extension(format!("{}.absent", "yml"))
+    let absent_marker = latest
+        .with_extension(format!("{}.absent", "yml"))
         .parent()
         .map(|_| PathBuf::from(format!("{}.absent", latest.display())));
     if let Some(marker) = absent_marker

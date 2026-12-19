@@ -25,6 +25,7 @@ toml.workspace = true
 tracing.workspace = true
 serde.workspace = true
 reqwest.workspace = true
+chrono = "0.4"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

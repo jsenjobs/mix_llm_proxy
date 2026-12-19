@@ -3,30 +3,28 @@
 
 use serde_yaml::{Mapping, Value};
 
-use super::{TakeoverError, TakeoverPaths, TakeoverStatus, backup, gateway_base, inbound_token, read_to_string, write_atomic, CREDENTIAL_REF, ROUTE_NAME};
-use crate::config::Config;
+use super::{
+    AgentKind, CREDENTIAL_REF, ROUTE_NAME, TakeoverError, TakeoverPaths, TakeoverStatus, backup,
+    gateway_profile_base, inbound_token, read_to_string, takeover_config, write_atomic,
+};
+use crate::config::{AgentConfig, Config};
 
-fn patch_entry<'a>(entries: &'a mut Vec<Value>, id: &str) -> Option<&'a mut Value> {
+fn patch_entry<'a>(entries: &'a mut [Value], id: &str) -> Option<&'a mut Value> {
     entries
         .iter_mut()
         .find(|entry| entry.get("id").and_then(Value::as_str) == Some(id))
 }
 
 /// The models dsh should list for our route, taken from the agent's selection.
-fn route_models(config: &Config) -> Vec<Value> {
-    config
-        .agents
-        .dsh
+fn route_models(config: &Config, profile: &AgentConfig) -> Vec<Value> {
+    profile
         .mapped_models
         .iter()
         .filter_map(|name| {
             let model = config.mapped_models.get(name)?;
             let mut entry = Mapping::new();
             entry.insert(Value::from("id"), Value::from(name.clone()));
-            entry.insert(
-                Value::from("name"),
-                Value::from(model.display_name.clone().unwrap_or_else(|| name.clone())),
-            );
+            entry.insert(Value::from("name"), Value::from(name.clone()));
             if let Some(window) = model.context_window {
                 entry.insert(Value::from("contextWindow"), Value::from(window));
             }
@@ -35,15 +33,19 @@ fn route_models(config: &Config) -> Vec<Value> {
         .collect()
 }
 
-fn managed_patch(original: &str, config: &Config) -> Result<String, TakeoverError> {
+fn managed_patch(
+    original: &str,
+    config: &Config,
+    profile: &AgentConfig,
+) -> Result<String, TakeoverError> {
     let mut entries: Vec<Value> = if original.trim().is_empty() {
         Vec::new()
     } else {
         serde_yaml::from_str(original).map_err(|e| TakeoverError::Yaml(e.to_string()))?
     };
-    let base = gateway_base(config);
-    let model = config.agents.dsh.roles.get("default").cloned();
-    let models = route_models(config);
+    let base = gateway_profile_base(config, AgentKind::Dsh, &profile.name);
+    let model = profile.roles.get("default").cloned();
+    let models = route_models(config, profile);
 
     let pi_ai = patch_entry(&mut entries, "llm-pi-ai");
     let pi_ai = match pi_ai {
@@ -53,9 +55,7 @@ fn managed_patch(original: &str, config: &Config) -> Result<String, TakeoverErro
                 (Value::from("id"), Value::from("llm-pi-ai")),
                 (Value::from("config"), Value::Mapping(Mapping::new())),
             ])));
-            entries
-                .last_mut()
-                .expect("just pushed")
+            entries.last_mut().expect("just pushed")
         }
     };
     {
@@ -94,10 +94,11 @@ fn managed_patch(original: &str, config: &Config) -> Result<String, TakeoverErro
                 entries.last_mut().expect("just pushed")
             }
         };
-        if let Some(config_map) = default
-            .as_mapping_mut()
-            .and_then(|m| m.entry(Value::from("config")).or_insert_with(|| Value::Mapping(Mapping::new())).as_mapping_mut())
-        {
+        if let Some(config_map) = default.as_mapping_mut().and_then(|m| {
+            m.entry(Value::from("config"))
+                .or_insert_with(|| Value::Mapping(Mapping::new()))
+                .as_mapping_mut()
+        }) {
             config_map.insert(Value::from("provider"), Value::from(ROUTE_NAME));
             config_map.insert(Value::from("model"), Value::from(model));
         }
@@ -130,14 +131,8 @@ fn credentials_document(original: &str, token: &str) -> Result<String, TakeoverE
     serde_yaml::to_string(&doc).map_err(|e| TakeoverError::Yaml(e.to_string()))
 }
 
-fn model_json(original: &str, config: &Config) -> String {
-    let model = config
-        .agents
-        .dsh
-        .roles
-        .get("default")
-        .cloned()
-        .unwrap_or_default();
+fn model_json(original: &str, profile: &AgentConfig) -> String {
+    let model = profile.roles.get("default").cloned().unwrap_or_default();
     let mut value: serde_json::Value = serde_json::from_str(original).unwrap_or_default();
     value["provider"] = serde_json::Value::String(ROUTE_NAME.into());
     if !model.is_empty() {
@@ -147,8 +142,9 @@ fn model_json(original: &str, config: &Config) -> String {
 }
 
 pub fn apply(paths: &TakeoverPaths, config: &Config) -> Result<(), TakeoverError> {
+    let takeover = takeover_config(config, AgentKind::Dsh)?;
     let token = inbound_token(config);
-    for profile in config.agents.dsh.profiles_or_default() {
+    for profile in takeover.profiles_or_default() {
         let patch_path = paths.dsh_profile_patch(&profile);
         let Some(original) = read_to_string(&patch_path)? else {
             return Err(TakeoverError::Conflict(format!(
@@ -164,7 +160,7 @@ pub fn apply(paths: &TakeoverPaths, config: &Config) -> Result<(), TakeoverError
                 "profile `{profile}` uses !!js tags"
             )));
         }
-        let managed = managed_patch(&original, config)?;
+        let managed = managed_patch(&original, config, takeover)?;
         backup::save(&paths.state, "dsh", &patch_path)?;
         write_atomic(&patch_path, &managed)?;
     }
@@ -180,7 +176,7 @@ pub fn apply(paths: &TakeoverPaths, config: &Config) -> Result<(), TakeoverError
     }
     let model_path = paths.dsh_tui_model();
     let original = read_to_string(&model_path)?.unwrap_or_default();
-    let managed = model_json(&original, config);
+    let managed = model_json(&original, takeover);
     backup::save(&paths.state, "dsh", &model_path)?;
     write_atomic(&model_path, &managed)?;
     Ok(())
@@ -200,9 +196,10 @@ pub fn revert(paths: &TakeoverPaths) -> Result<(), TakeoverError> {
 }
 
 pub fn status(paths: &TakeoverPaths, config: &Config) -> TakeoverStatus {
-    let profile = config
-        .agents
-        .dsh
+    let Ok(takeover) = takeover_config(config, AgentKind::Dsh) else {
+        return TakeoverStatus::PendingApply;
+    };
+    let profile = takeover
         .profiles_or_default()
         .into_iter()
         .next()
@@ -211,7 +208,7 @@ pub fn status(paths: &TakeoverPaths, config: &Config) -> TakeoverStatus {
     let Ok(Some(patch)) = read_to_string(&patch_path) else {
         return TakeoverStatus::NotInstalled;
     };
-    let base = gateway_base(config);
+    let base = gateway_profile_base(config, AgentKind::Dsh, &takeover.name);
     let model = read_to_string(&paths.dsh_tui_model())
         .ok()
         .flatten()

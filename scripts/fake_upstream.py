@@ -146,11 +146,31 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("content-type", "text/event-stream")
             self.end_headers()
-            for event in [
+            events = [
                 "data: " + json.dumps(chunk) + "\n\n",
                 "data: " + json.dumps(finish) + "\n\n",
-                "data: [DONE]\n\n",
-            ]:
+            ]
+            if body.get("stream_options", {}).get("include_usage"):
+                events.append(
+                    "data: "
+                    + json.dumps(
+                        {
+                            "id": "chatcmpl_fake",
+                            "object": "chat.completion.chunk",
+                            "created": 0,
+                            "model": body.get("model", "remote"),
+                            "choices": [],
+                            "usage": {
+                                "prompt_tokens": 3,
+                                "completion_tokens": 1,
+                                "total_tokens": 4,
+                            },
+                        }
+                    )
+                    + "\n\n"
+                )
+            events.append("data: [DONE]\n\n")
+            for event in events:
                 self.wfile.write(event.encode())
                 self.wfile.flush()
             return

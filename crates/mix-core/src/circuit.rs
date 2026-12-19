@@ -13,7 +13,7 @@ pub enum CircuitView {
     HalfOpen,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Entry {
     consecutive_failures: u32,
     /// (when, ok) outcomes in the sliding window.
@@ -21,18 +21,6 @@ struct Entry {
     open_until: Option<Instant>,
     probing: bool,
     last_error: Option<String>,
-}
-
-impl Default for Entry {
-    fn default() -> Self {
-        Self {
-            consecutive_failures: 0,
-            window: Vec::new(),
-            open_until: None,
-            probing: false,
-            last_error: None,
-        }
-    }
 }
 
 pub struct Circuits {
@@ -81,7 +69,9 @@ impl Circuits {
         entry.open_until = None;
         entry.probing = false;
         entry.last_error = None;
-        entry.window.retain(|(at, _)| now.duration_since(*at) < self.window);
+        entry
+            .window
+            .retain(|(at, _)| now.duration_since(*at) < self.window);
         entry.window.push((now, true));
     }
 
@@ -92,7 +82,9 @@ impl Circuits {
         if let Some(error) = error {
             entry.last_error = Some(error);
         }
-        entry.window.retain(|(at, _)| now.duration_since(*at) < self.window);
+        entry
+            .window
+            .retain(|(at, _)| now.duration_since(*at) < self.window);
         entry.window.push((now, false));
         let consecutive = entry.consecutive_failures >= self.failure_threshold;
         let rate = {
@@ -122,7 +114,9 @@ impl Circuits {
     }
 
     pub fn last_error(&self, provider: &str) -> Option<String> {
-        self.entries.get(provider).and_then(|e| e.last_error.clone())
+        self.entries
+            .get(provider)
+            .and_then(|e| e.last_error.clone())
     }
 
     /// The providers with any recorded outcome, for the UI's health column.
@@ -186,7 +180,10 @@ mod tests {
                 circuits.record_failure("p2", at, None);
             }
         }
-        assert_eq!(circuits.state("p2", start + Duration::from_secs(9)), CircuitView::Closed);
+        assert_eq!(
+            circuits.state("p2", start + Duration::from_secs(9)),
+            CircuitView::Closed
+        );
         // The 10th sample: 7/10 failures exceed the 0.6 rate.
         circuits.record_failure("p2", start + Duration::from_secs(9), None);
         assert!(circuits.is_open("p2", start + Duration::from_secs(10)));

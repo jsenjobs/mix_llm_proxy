@@ -8,12 +8,14 @@ use ratatui_core::terminal::Terminal;
 use ratatui_crossterm::CrosstermBackend;
 
 pub mod app;
-pub mod kit;
+pub mod components;
+pub mod format;
 pub mod keys;
+pub mod kit;
 pub mod pages;
 pub mod state;
 pub mod terminal;
-mod theme;
+pub mod theme;
 
 use state::Gateway;
 
@@ -42,6 +44,10 @@ pub fn run() -> anyhow::Result<()> {
     let config = mix_core::config::Config::load_db(&connection)?;
     drop(connection);
     let gateway = Gateway::start(config)?;
+    let providers: Vec<String> = gateway.config.load().providers.keys().cloned().collect();
+    for provider in providers {
+        gateway.probe_in_background(provider);
+    }
     run_surface(gateway)
 }
 
@@ -56,11 +62,14 @@ fn run_surface(gateway: Gateway) -> anyhow::Result<()> {
     }));
     options.cache = nsh_engine::CacheOptions::off();
     options.limits = nsh_engine::Limits::standalone();
-    // The terminal's own background color and depth let nsh draw fills
-    // (cards, badges, selected rows); without them the look is bandless.
-    options.capabilities = terminal::capabilities();
+    // Draw with the terminal's own foreground, background and ANSI accents
+    // instead of nsh's ramp fills: the ramp is derived from the colors one
+    // front end reports, which can disagree with another viewer's
+    // appearance (or with a theme switched while the TUI runs).
+    options.capabilities = terminal::surface_capabilities(terminal::capabilities());
     let mut view = AppView::new(options);
-    view.load(App::Rust(Root::of::<app::App>().tokens(theme::tokens())))?;
+    let tokens = theme::tokens_without_surfaces();
+    view.load(App::Rust(Root::of::<app::App>().tokens(tokens)))?;
 
     let mut session = terminal::Session::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::BufWriter::new(

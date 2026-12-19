@@ -5,5 +5,5 @@ pub mod probe;
 pub mod protocol;
 pub mod route;
 pub mod script;
-pub mod takeover;
 pub mod sse;
+pub mod takeover;

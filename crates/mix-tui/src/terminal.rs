@@ -60,24 +60,11 @@ impl Drop for Session {
 /// (or no tty at all) gets the conservative fallback.
 pub fn capabilities() -> TerminalCapabilities {
     let mut capabilities = TerminalCapabilities::default();
-    let mut colors = ColorDepth::default();
     let term = std::env::var("TERM").unwrap_or_default();
     let colorterm = std::env::var("COLORTERM").unwrap_or_default();
+    let term_program = std::env::var("TERM_PROGRAM").unwrap_or_default();
     let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-    if no_color {
-        colors = ColorDepth::Monochrome;
-    } else if !(colorterm.eq_ignore_ascii_case("truecolor")
-        || colorterm.eq_ignore_ascii_case("24bit"))
-    {
-        colors = if term.contains("256color") {
-            ColorDepth::Ansi256
-        } else if term.is_empty() {
-            ColorDepth::TrueColor
-        } else {
-            ColorDepth::Ansi16
-        };
-    }
-    capabilities.colors = colors;
+    capabilities.colors = color_depth(&term, &colorterm, &term_program, no_color);
 
     // Query OSC 10 (foreground), OSC 11 (background) and DA1 as the stop.
     let query = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[c";
@@ -135,6 +122,70 @@ pub fn capabilities() -> TerminalCapabilities {
         };
     }
     capabilities
+}
+
+/// Strip the terminal's reported RGB default colors before handing the
+/// capabilities to nsh. nsh derives its surface ramp (filled cards,
+/// badges, selection bands) from those colors at draw time; when the same
+/// session is shown by another client with a light appearance, or the
+/// terminal theme switches while the TUI runs, those explicit dark fills
+/// hide the terminal-default foreground. Keeping the detected depth and
+/// light/dark scheme but dropping the colors makes nsh draw in its
+/// terminal-native look: no explicit fills, ANSI accents and the terminal's
+/// own foreground/background, so every viewer stays readable.
+pub fn surface_capabilities(mut capabilities: TerminalCapabilities) -> TerminalCapabilities {
+    capabilities.background_color = None;
+    capabilities.foreground_color = None;
+    capabilities
+}
+
+/// The terminal's color depth from its environment. Modern terminals
+/// support at least 256 colors even when `TERM` carries no `256color`
+/// suffix; only terminals known to be 16-color get the bandless look.
+fn color_depth(term: &str, colorterm: &str, term_program: &str, no_color: bool) -> ColorDepth {
+    if no_color {
+        return ColorDepth::Monochrome;
+    }
+    if colorterm.eq_ignore_ascii_case("truecolor") || colorterm.eq_ignore_ascii_case("24bit") {
+        return ColorDepth::TrueColor;
+    }
+    let term = term.to_ascii_lowercase();
+    let known_truecolor = [
+        "kitty",
+        "ghostty",
+        "wezterm",
+        "alacritty",
+        "foot",
+        "contour",
+    ]
+    .iter()
+    .any(|name| term.contains(name));
+    let clearly_16 = term.contains("16color")
+        || matches!(
+            term.as_str(),
+            "dumb" | "linux" | "vt100" | "vt102" | "vt220" | "ansi" | "cons25"
+        );
+    if term.is_empty() || known_truecolor {
+        ColorDepth::TrueColor
+    } else if clearly_16 {
+        ColorDepth::Ansi16
+    } else if term.contains("256color")
+        || term.contains("direct")
+        || !term_program.is_empty()
+        || [
+            "xterm", "screen", "tmux", "rxvt", "vte", "gnome", "konsole", "eterm", "st-", "st",
+            "hyper", "warp", "tabby", "rio", "iterm",
+        ]
+        .iter()
+        .any(|name| term == *name || term.starts_with(&format!("{name}-")))
+    {
+        ColorDepth::Ansi256
+    } else {
+        // Modern terminals almost all support 256 colors; assuming 16
+        // colors turns nsh to its bandless look, which paints dark blocks
+        // on light terminals.
+        ColorDepth::Ansi256
+    }
 }
 
 /// `rgb:RRRR/GGGG/BBBB` (1–4 hex digits per channel).
@@ -332,5 +383,66 @@ pub fn convert(event: crossterm::event::Event) -> RunEvent {
                 release: false,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surface_capabilities_strip_only_reported_colors() {
+        let mut caps = TerminalCapabilities::default();
+        caps.background = nsh_core::platform::ColorScheme::Light;
+        caps.colors = ColorDepth::TrueColor;
+        caps.background_color = Some([250, 250, 250]);
+        caps.foreground_color = Some([20, 20, 20]);
+        let stripped = surface_capabilities(caps);
+        assert_eq!(stripped.background, nsh_core::platform::ColorScheme::Light);
+        assert_eq!(stripped.colors, ColorDepth::TrueColor);
+        assert_eq!(stripped.background_color, None);
+        assert_eq!(stripped.foreground_color, None);
+    }
+
+    #[test]
+    fn color_depth_assumes_256_colors_for_modern_terminals() {
+        assert_eq!(
+            color_depth("xterm-256color", "", "", false),
+            ColorDepth::Ansi256
+        );
+        assert_eq!(color_depth("xterm", "", "", false), ColorDepth::Ansi256);
+        assert_eq!(color_depth("", "", "", false), ColorDepth::TrueColor);
+        assert_eq!(
+            color_depth("xterm-256color", "truecolor", "", false),
+            ColorDepth::TrueColor
+        );
+        assert_eq!(
+            color_depth("xterm-kitty", "", "", false),
+            ColorDepth::TrueColor
+        );
+        assert_eq!(
+            color_depth("xterm-ghostty", "", "", false),
+            ColorDepth::TrueColor
+        );
+        assert_eq!(
+            color_depth("xterm-16color", "", "", false),
+            ColorDepth::Ansi16
+        );
+        assert_eq!(color_depth("vt100", "", "", false), ColorDepth::Ansi16);
+        assert_eq!(color_depth("dumb", "", "", false), ColorDepth::Ansi16);
+        assert_eq!(color_depth("foot", "", "", false), ColorDepth::TrueColor);
+        assert_eq!(color_depth("screen", "", "", false), ColorDepth::Ansi256);
+        assert_eq!(
+            color_depth("weird-term", "", "", false),
+            ColorDepth::Ansi256
+        );
+        assert_eq!(
+            color_depth("xterm-256color", "", "Apple_Terminal", false),
+            ColorDepth::Ansi256
+        );
+        assert_eq!(
+            color_depth("xterm-256color", "", "", true),
+            ColorDepth::Monochrome
+        );
     }
 }

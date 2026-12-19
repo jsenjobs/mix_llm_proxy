@@ -69,9 +69,11 @@ display_name = "m"
 $TARGETS
 
 [agents.codex]
-enabled = true
+[[agents.codex.configs]]
+name = "default"
+status = "takeover"
 mapped_models = ["m"]
-[agents.codex.roles]
+[agents.codex.configs.roles]
 default = "m"
 TOML
 
@@ -99,7 +101,7 @@ SEED
 MIX_LLM_PROXY_HOME="$WORK/state" "$BIN" serve >"$WORK/gateway.log" 2>&1 &
 GATEWAY_PID=$!
 for _ in $(seq 1 50); do
-  if curl -s -o /dev/null "http://127.0.0.1:$GATEWAY_PORT/v1/models"; then break; fi
+  if curl -s -o /dev/null "http://127.0.0.1:$GATEWAY_PORT/codex/default/v1/models"; then break; fi
   sleep 0.1
 done
 
@@ -109,7 +111,7 @@ model = "m"
 
 [model_providers.mix]
 name = "mix"
-base_url = "http://127.0.0.1:$GATEWAY_PORT/v1"
+base_url = "http://127.0.0.1:$GATEWAY_PORT/codex/default/v1"
 wire_api = "responses"
 requires_openai_auth = false
 TOML

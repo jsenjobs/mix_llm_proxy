@@ -6,7 +6,11 @@
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "mix-llm-proxy", version, about = "Unified LLM gateway with provider failover")]
+#[command(
+    name = "mix-llm-proxy",
+    version,
+    about = "Unified LLM gateway with provider failover"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -87,15 +91,13 @@ fn serve(port_override: Option<u16>) -> anyhow::Result<()> {
         let state = mix_server::AppState::new(shared, logs);
         state.scripts.store(std::sync::Arc::new(scripts));
         let listen = state.config.load().server.listen.clone();
-        let handle = mix_server::start(state, &listen)
-            .await
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::AddrInUse {
-                    mix_tui::port_in_use(&listen)
-                } else {
-                    anyhow::anyhow!("无法监听 {listen}: {error}")
-                }
-            })?;
+        let handle = mix_server::start(state, &listen).await.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AddrInUse {
+                mix_tui::port_in_use(&listen)
+            } else {
+                anyhow::anyhow!("无法监听 {listen}: {error}")
+            }
+        })?;
         println!("listening on http://{}", handle.addr);
         tokio::signal::ctrl_c().await?;
         let _ = handle.shutdown.send(());
@@ -128,7 +130,7 @@ fn probe(provider: String) -> anyhow::Result<()> {
             }
         }
         match &report.usage {
-            Some(usage) => println!("usage: {}", usage.lines.join(" · ")),
+            Some(usage) => println!("usage: {}", usage.summary()),
             None => println!("usage: (provider has no usage endpoint)"),
         }
         if let Some(error) = &report.models_error {

@@ -1,152 +1,253 @@
-//! Logs: a live request list, colored by outcome, clickable for detail.
+//! Logs: a live request list, windowed and colored by outcome, with an
+//! errors-only filter and a detail modal for every attempt.
 
 use nsh_core::prelude::*;
 
-use crate::app::{BadgeTone, badge, state};
+use crate::app::{Page, Pane, state};
+use crate::components::{self, RowSelection, Tone, badge, empty, list_row};
 
-/// How many log rows the list shows (and the detail cursor ranges over).
-pub const LOG_ROWS: usize = 60;
+/// How many log rows the query may return; the panel windows them.
+pub const MAX_ROWS: usize = 500;
 
 pub fn logs_page() -> impl IntoElement {
     let ui = state();
-    let selected = ui.selected;
-    let page = ui.page;
-    let logs_paused = ui.logs_paused;
-    let log_filter = ui.log_filter;
-    let tick = signal(0u32);
-    // Re-read the database twice a second unless paused.
-    set_interval(std::time::Duration::from_millis(500), move || {
-        if !logs_paused.get() {
-            tick.update(|value| *value = value.wrapping_add(1));
-        }
-    });
+    let list_focused = ui.list_focused();
+    let tick = ui.tick;
+    let paused = ui.logs_paused;
+    let filter = ui.log_filter;
     let gateway = ui.gateway.clone();
+    let live_gateway = gateway.clone();
+    let live_rows = ui.log_rows;
     let stats_gateway = gateway.clone();
-
     view()
+        .flex_1()
         .flex_col()
-        .gap_2()
-        .child(
+        .min_h(px(0.0))
+        .child(components::panel(
+            "请求日志",
+            list_focused,
             view()
                 .flex_row()
                 .items_center()
-                .gap_2()
-                .child(
-                    text("请求日志")
-                        .text_size(px(15.0))
-                        .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
-                        .text_color(nsh_base::theme().foreground),
-                )
-                .child(
-                    text(move || {
-                        if logs_paused.get() {
-                            "已暂停 · space 继续 · Enter 查看详情"
-                        } else {
-                            "实时 · space 暂停 · Enter 查看详情"
-                        }
-                        .to_string()
-                    })
-                    .text_size(px(11.0))
-                    .text_color(nsh_base::theme().muted_foreground),
-                )
-                .child(view().flex_1())
+                .gap_1()
+                .child(dynamic(move || {
+                    if paused.get() {
+                        badge("日志已暂停".into(), Tone::Warn).into_element()
+                    } else if filter.with(|filter| filter.min_status.is_some()) {
+                        badge("仅错误".into(), Tone::Accent).into_element()
+                    } else {
+                        badge("实时".into(), Tone::Good).into_element()
+                    }
+                }))
                 .child(
                     text(move || {
                         let _ = tick.get();
                         let since = mix_core::logstore::now_ms() - 24 * 3600 * 1000;
                         match stats_gateway.logs.stats_since(since) {
                             Ok(stats) => format!(
-                                "今日 {} · 成功 {} · 转移 {} · 首字 {}",
+                                "近24h {} · 成功 {} · 转移 {} · 首字 {} · 输出 {} · ↑{} ↓{}",
                                 stats.total,
                                 stats.ok,
                                 stats.failover,
                                 stats
                                     .avg_first_token_ms
-                                    .map(|ms| format!("{ms:.0}ms"))
-                                    .unwrap_or_else(|| "—".into())
+                                    .map(|ms| crate::format::duration(ms as i64))
+                                    .unwrap_or_else(|| "—".into()),
+                                crate::format::rate(stats.output_tokens_per_sec),
+                                crate::format::tokens(stats.input_tokens),
+                                crate::format::tokens(stats.output_tokens),
                             ),
                             Err(_) => String::new(),
                         }
                     })
-                    .text_size(px(11.0))
-                    .text_color(nsh_base::theme().muted_foreground),
+                    .text_size(px(10.0))
+                    .text_color(nsh_base::theme().muted_foreground)
+                    .truncate(),
                 ),
+            view()
+                .flex_col()
+                .flex_grow(1.0)
+                .min_h(px(0.0))
+                .child(log_header())
+                .child(components::list_body(
+                    ui.list_rows,
+                    dynamic(move || {
+                        let rows = if paused.get() {
+                            live_rows.get()
+                        } else {
+                            let rows = live_gateway
+                                .logs
+                                .recent(MAX_ROWS, &filter.get())
+                                .unwrap_or_default();
+                            if live_rows.get_untracked() != rows {
+                                live_rows.set(rows.clone());
+                            }
+                            rows
+                        };
+                        list_view(rows).into_element()
+                    }),
+                )),
+        ))
+}
+
+fn log_header() -> View {
+    let muted = || nsh_base::theme().muted_foreground;
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .h(px(15.0))
+        .px_1()
+        .child(
+            text("时间")
+                .w(px(72.0))
+                .text_size(px(10.0))
+                .text_color(muted()),
         )
-        .child(dynamic(move || {
-            let _ = tick.get();
-            let filter = log_filter.get();
-            let rows = gateway.logs.recent(200, &filter).unwrap_or_default();
-            if rows.is_empty() {
-                return view()
+        .child(
+            text("状态")
+                .w(px(50.0))
+                .text_size(px(10.0))
+                .text_color(muted()),
+        )
+        .child(
+            text("模型")
+                .flex_grow(1.0)
+                .min_w(px(0.0))
+                .text_size(px(10.0))
+                .text_color(muted()),
+        )
+        .child(
+            text("耗时")
+                .w(px(50.0))
+                .text_size(px(10.0))
+                .text_color(muted()),
+        )
+        .child(
+            text("速度")
+                .w(px(72.0))
+                .text_size(px(10.0))
+                .text_color(muted()),
+        )
+        .child(
+            text("Tokens")
+                .w(px(92.0))
+                .text_size(px(10.0))
+                .text_color(muted()),
+        )
+}
+
+#[allow(clippy::needless_range_loop)]
+fn list_view(rows: Vec<mix_core::logstore::RequestRow>) -> impl IntoElement {
+    let ui = state();
+    let selected = ui.selected;
+    let pane = ui.pane;
+    let rows_signal = ui.list_rows;
+    if rows.is_empty() {
+        return empty("还没有请求。网关收到调用后会立即出现在这里。").into_element();
+    }
+    let cursor = selected
+        .get()
+        .get(&Page::Logs)
+        .copied()
+        .unwrap_or(0)
+        .min(rows.len() - 1);
+    let (start, end) = components::window(rows.len(), cursor, rows_signal.get().max(1));
+    let mut list = view().flex_col();
+    for position in start..end {
+        let row = &rows[position];
+        let tone = if row.status_code >= 500 {
+            Tone::Warn
+        } else if row.status_code >= 400 {
+            Tone::Muted
+        } else {
+            Tone::Good
+        };
+        let is_selected = position == cursor;
+        let row_selection = if is_selected {
+            ui.list_selection()
+        } else {
+            RowSelection::None
+        };
+        let selection = ui.selected;
+        list = list.child(
+            list_row(
+                row_selection,
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .flex_1()
+                    .min_w(px(0.0))
                     .child(
-                        text("还没有请求。")
-                            .text_size(px(12.0))
+                        text(crate::format::clock(row.started_at_ms))
+                            .w(px(72.0))
+                            .flex_shrink_0()
+                            .text_size(px(10.0))
                             .text_color(nsh_base::theme().muted_foreground),
                     )
-                    .into_element();
-            }
-            let cursor = selected.get().get(&page.get()).copied().unwrap_or(0);
-            let mut list = view().flex_col().gap_1();
-            for (i, row) in rows.into_iter().take(LOG_ROWS).enumerate() {
-                let tone = if row.status_code >= 500 {
-                    BadgeTone::Warn
-                } else if row.status_code >= 400 {
-                    BadgeTone::Muted
-                } else {
-                    BadgeTone::Good
-                };
-                let is_selected = i == cursor;
-                list = list.child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .px_3()
-                        .py_1()
-                        .rounded(px(8.0))
-                        .bg({
-                            let theme = nsh_base::theme();
-                            if is_selected { theme.accent } else { theme.card }
-                        })
-                        .border_1()
-                        .border_color({
-                            let theme = nsh_base::theme();
-                            if is_selected { theme.ring } else { theme.border }
-                        })
-                        .on_press(move || {
-                            selected.update(|map| {
-                                map.insert(crate::app::Page::Logs, i);
-                            });
-                        })
-                        .child(badge(row.status_code.to_string(), tone))
-                        .child(
-                            text(row.external_model.clone())
-                                .text_size(px(13.0))
-                                .font_weight(nsh_core::element::FontWeight::MEDIUM)
-                                .text_color(nsh_base::theme().foreground),
-                        )
-                        .child(
-                            text(row.protocol.clone())
-                                .text_size(px(11.0))
-                                .text_color(nsh_base::theme().muted_foreground),
-                        )
-                        .child(
-                            text(row.final_provider.clone().unwrap_or_else(|| "—".into()))
-                                .text_size(px(11.0))
-                                .text_color(nsh_base::theme().muted_foreground),
-                        )
-                        .child(view().flex_1())
-                        .child(
-                            text(format!(
-                                "{}{}ms",
-                                if row.failover { "↻ " } else { "" },
-                                row.duration_ms
-                            ))
-                            .text_size(px(11.0))
+                    .child(
+                        text(row.status_code.to_string())
+                            .w(px(50.0))
+                            .flex_shrink_0()
+                            .text_size(px(10.0))
+                            .text_color(match tone {
+                                Tone::Good => nsh_base::theme().primary,
+                                Tone::Warn => nsh_base::theme().destructive,
+                                Tone::Accent | Tone::Muted => nsh_base::theme().muted_foreground,
+                            }),
+                    )
+                    .child(
+                        text(format!(
+                            "{}{}{}/{}",
+                            if row.failover { "↻" } else { "" },
+                            if row.stream { "⇢ " } else { "" },
+                            row.final_provider.as_deref().unwrap_or("—"),
+                            row.external_model
+                        ))
+                        .truncate()
+                        .flex_grow(1.0)
+                        .min_w(px(0.0))
+                        .text_size(px(12.0))
+                        .font_weight(nsh_core::element::FontWeight::MEDIUM)
+                        .text_color(nsh_base::theme().foreground),
+                    )
+                    .child(
+                        text(crate::format::duration(row.duration_ms))
+                            .w(px(50.0))
+                            .flex_shrink_0()
+                            .text_size(px(10.0))
                             .text_color(nsh_base::theme().muted_foreground),
-                        ),
-                );
-            }
-            list.into_element()
-        }))
+                    )
+                    .child(
+                        text(crate::format::rate(row.output_tokens_per_sec()))
+                            .w(px(72.0))
+                            .flex_shrink_0()
+                            .text_size(px(10.0))
+                            .text_color(nsh_base::theme().muted_foreground),
+                    )
+                    .child(
+                        text(format!(
+                            "↑{} ↓{}",
+                            crate::format::optional_tokens(row.input_tokens),
+                            crate::format::optional_tokens(row.output_tokens)
+                        ))
+                        .w(px(92.0))
+                        .flex_shrink_0()
+                        .text_size(px(10.0))
+                        .text_color(nsh_base::theme().muted_foreground),
+                    ),
+            )
+            .on_mouse_up(move |event: &MouseEvent| {
+                if event.button == Some(MouseButton::Left) {
+                    pane.set(Pane::List);
+                    selection.update(|map| {
+                        map.insert(Page::Logs, position);
+                    });
+                }
+            })
+            .focusable(false),
+        );
+    }
+    list.into_element()
 }

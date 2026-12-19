@@ -1,116 +1,94 @@
-//! Overview: gateway status, today's stats and agent state as stat cards.
+//! Overview: service status, today's stats, protocol routing, harness
+//! takeover and the most recent errors, as rounded panels.
+
+use std::rc::Rc;
 
 use nsh_core::prelude::*;
 
-use crate::app::{BadgeTone, badge, state};
+use crate::app::{Ui, state};
+use crate::components::{self, Tone, badge, key_value};
 
 pub fn overview_page() -> impl IntoElement {
     let ui = state();
+    let tick = ui.tick;
     let gateway = ui.gateway.clone();
-    let takeover_signal = ui.takeover;
-    let tick = signal(0u32);
-    let service_gateway = gateway.clone();
-    let service_header = gateway.clone();
-    let today_gateway = gateway.clone();
-    let today_ok = gateway.clone();
-    let failover_gateway = gateway.clone();
-    let first_token_gateway = gateway.clone();
-    let agents_gateway = gateway.clone();
-    let errors_gateway = gateway.clone();
-    // Refresh the visible statistics twice a second.
-    set_interval(std::time::Duration::from_millis(500), move || {
-        tick.update(|value| *value = value.wrapping_add(1));
-    });
     view()
+        .flex_1()
         .flex_col()
-        .gap_3()
+        .gap_2()
+        .min_h(px(0.0))
         .child(
             view()
                 .flex_row()
-                .items_center()
                 .gap_2()
-                .child(
-                    text("概览")
-                        .text_size(px(15.0))
-                        .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
-                        .text_color(nsh_base::theme().foreground),
-                )
-                .child(view().flex_1())
-                .child(
-                    text(move || {
-                        let _ = tick.get();
-                        let config = service_header.config.load();
-                        let protocols = [mix_core::protocol::Protocol::Messages, mix_core::protocol::Protocol::Responses, mix_core::protocol::Protocol::Chat]
-                            .iter()
-                            .filter(|p| !mix_core::route::exposed_models_for(&config, **p).is_empty())
-                            .map(|p| p.key())
-                            .collect::<Vec<_>>();
-                        if protocols.is_empty() {
-                            "尚未暴露任何协议".into()
-                        } else {
-                            format!("已暴露协议 {}", protocols.join(" · "))
-                        }
-                    })
-                    .text_size(px(12.0))
-                    .text_color(nsh_base::theme().muted_foreground),
-                ),
-        )
-        // A row of stat cards.
-        .child(
-            view()
-                .flex_row()
-                .gap_3()
+                .h(px(88.0))
                 .child(stat_card(
                     "监听地址",
-                    move || {
-                        let _ = tick.get();
-                        service_gateway.config.load().server.listen.clone()
+                    {
+                        let gateway = gateway.clone();
+                        move || {
+                            let _ = tick.get();
+                            gateway.config.load().server.listen.clone()
+                        }
                     },
                     None,
                 ))
                 .child(stat_card(
                     "今日请求",
-                    move || {
-                        let _ = tick.get();
-                        let since = mix_server::forward::now_ms() - 24 * 3600 * 1000;
-                        match today_gateway.logs.stats_since(since) {
-                            Ok(stats) => stats.total.to_string(),
-                            Err(_) => "—".into(),
+                    {
+                        let gateway = gateway.clone();
+                        move || {
+                            let _ = tick.get();
+                            let since = mix_core::logstore::now_ms() - 24 * 3600 * 1000;
+                            match gateway.logs.stats_since(since) {
+                                Ok(stats) => stats.total.to_string(),
+                                Err(_) => "—".into(),
+                            }
                         }
                     },
-                    Some(Box::new(move || {
-                        let _ = tick.get();
-                        let since = mix_server::forward::now_ms() - 24 * 3600 * 1000;
-                        today_ok
-                            .logs
-                            .stats_since(since)
-                            .map(|stats| (format!("成功 {}", stats.ok), BadgeTone::Good))
-                            .ok()
+                    Some(dynamic({
+                        let gateway = gateway.clone();
+                        move || {
+                            let _ = tick.get();
+                            let since = mix_core::logstore::now_ms() - 24 * 3600 * 1000;
+                            match gateway.logs.stats_since(since) {
+                                Ok(stats) => {
+                                    badge(format!("成功 {}", stats.ok), Tone::Good).into_element()
+                                }
+                                Err(_) => view().into_element(),
+                            }
+                        }
                     })),
                 ))
                 .child(stat_card(
                     "故障转移",
-                    move || {
-                        let _ = tick.get();
-                        let since = mix_server::forward::now_ms() - 24 * 3600 * 1000;
-                        match failover_gateway.logs.stats_since(since) {
-                            Ok(stats) => stats.failover.to_string(),
-                            Err(_) => "—".into(),
+                    {
+                        let gateway = gateway.clone();
+                        move || {
+                            let _ = tick.get();
+                            let since = mix_core::logstore::now_ms() - 24 * 3600 * 1000;
+                            match gateway.logs.stats_since(since) {
+                                Ok(stats) => stats.failover.to_string(),
+                                Err(_) => "—".into(),
+                            }
                         }
                     },
                     None,
                 ))
                 .child(stat_card(
                     "平均首字",
-                    move || {
-                        let _ = tick.get();
-                        let since = mix_server::forward::now_ms() - 24 * 3600 * 1000;
-                        match first_token_gateway.logs.stats_since(since) {
-                            Ok(stats) => stats
-                                .avg_first_token_ms
-                                .map(|ms| format!("{ms:.0} ms"))
-                                .unwrap_or_else(|| "—".into()),
-                            Err(_) => "—".into(),
+                    {
+                        let gateway = gateway.clone();
+                        move || {
+                            let _ = tick.get();
+                            let since = mix_core::logstore::now_ms() - 24 * 3600 * 1000;
+                            match gateway.logs.stats_since(since) {
+                                Ok(stats) => stats
+                                    .avg_first_token_ms
+                                    .map(|ms| format!("{ms:.0} ms"))
+                                    .unwrap_or_else(|| "—".into()),
+                                Err(_) => "—".into(),
+                            }
                         }
                     },
                     None,
@@ -118,121 +96,273 @@ pub fn overview_page() -> impl IntoElement {
         )
         .child(
             view()
-                .flex_col()
+                .flex_row()
                 .gap_2()
-                .p_3()
-                .rounded(px(10.0))
-                .bg(nsh_base::theme().card)
-                .border_1()
-                .border_color(nsh_base::theme().border)
-                .child(section("Agent 代理"))
-                .child(dynamic(move || {
-                    let takeover = takeover_signal.get();
-                    let config = agents_gateway.config.load();
-                    let mut row = view().flex_row().items_center().gap_3();
-                    for (kind, agent) in [
-                        ("codex", &config.agents.codex),
-                        ("claude", &config.agents.claude),
-                        ("opencode", &config.agents.opencode),
-                        ("dsh", &config.agents.dsh),
-                    ] {
-                        let status = takeover.get(kind).cloned().unwrap_or_else(|| {
-                            if agent.enabled {
-                                "待应用".into()
-                            } else {
-                                "未开启".into()
-                            }
-                        });
-                        row = row.child(
-                            text(format!("{kind}：{status}"))
-                                .text_size(px(13.0))
-                                .text_color(nsh_base::theme().foreground),
-                        );
-                    }
-                    row.into_element()
-                })),
+                .flex_1()
+                .min_h(px(0.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .flex_col()
+                        .min_h(px(0.0))
+                        .child(route_panel(ui.clone())),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .flex_col()
+                        .min_h(px(0.0))
+                        .child(inventory_panel(ui.clone())),
+                ),
         )
         .child(
             view()
-                .flex_col()
+                .h(px(132.0))
+                .flex_row()
                 .gap_2()
-                .p_3()
-                .rounded(px(10.0))
-                .bg(nsh_base::theme().card)
-                .border_1()
-                .border_color(nsh_base::theme().border)
-                .child(section("最近错误"))
+                .min_h(px(0.0))
                 .child(
-                    text(move || {
-                        let _ = tick.get();
-                        let rows = errors_gateway
-                            .logs
-                            .recent(3, &mix_core::logstore::LogFilter { since_ms: None, ..Default::default() })
-                            .unwrap_or_default();
-                        let errors: Vec<String> = rows
-                            .into_iter()
-                            .filter(|row| row.status_code >= 400)
-                            .map(|row| {
-                                format!(
-                                    "{} {} {} {}",
-                                    row.external_model,
-                                    row.status_code,
-                                    row.error_message.unwrap_or_default(),
-                                    row.duration_ms
-                                )
-                            })
-                            .collect();
-                        if errors.is_empty() {
-                            "没有错误".into()
-                        } else {
-                            errors.join("\n")
-                        }
-                    })
-                    .text_size(px(13.0))
-                    .text_color(nsh_base::theme().muted_foreground),
+                    view()
+                        .flex_1()
+                        .flex_col()
+                        .min_h(px(0.0))
+                        .child(agent_panel(ui.clone())),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .flex_col()
+                        .min_h(px(0.0))
+                        .child(errors_panel(ui.clone())),
                 ),
         )
 }
 
-/// A card with a caption, a big value and an optional badge.
 fn stat_card(
     title: &'static str,
     value: impl Fn() -> String + 'static,
-    badge_value: Option<Box<dyn Fn() -> Option<(String, BadgeTone)>>>,
+    extra: Option<nsh_core::element::AnyElement>,
 ) -> impl IntoElement {
-    let mut card = view()
-        .flex_col()
-        .gap_1()
-        .px_3()
-        .py_2()
-        .flex_1()
-        .rounded(px(10.0))
-        .bg(nsh_base::theme().card)
-        .border_1()
-        .border_color(nsh_base::theme().border)
-        .child(
-            text(title)
-                .text_size(px(12.0))
-                .text_color(nsh_base::theme().muted_foreground),
-        )
-        .child(
-            text(value)
-                .text_size(px(18.0))
-                .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
-                .text_color(nsh_base::theme().foreground),
-        );
-    if let Some(badge_value) = badge_value {
-        card = card.child(dynamic(move || match badge_value() {
-            Some((label, tone)) => badge(label, tone).into_element(),
-            None => view().into_element(),
-        }));
+    let mut body = view().flex_col().gap_1().child(
+        text(value)
+            .text_size(px(20.0))
+            .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
+            .text_color(nsh_base::theme().primary),
+    );
+    if let Some(extra) = extra {
+        body = body.child(extra);
     }
-    card
+    components::panel(title, false, view(), body)
 }
 
-pub fn section(title: &str) -> impl IntoElement {
-    text(title.to_string())
-        .text_size(px(12.0))
-        .font_weight(nsh_core::element::FontWeight::MEDIUM)
-        .text_color(nsh_base::theme().muted_foreground)
+fn route_panel(ui: Rc<Ui>) -> impl IntoElement {
+    let tick = ui.tick;
+    let draft = ui.draft;
+    dynamic(move || {
+        let _ = tick.get();
+        let config = draft.with(|draft| draft.config.clone());
+        let mut body = view().flex_col().gap_2();
+        for protocol in mix_core::protocol::Protocol::ALL {
+            let count = mix_core::route::exposed_models_for(&config, protocol).len();
+            body = body.child(key_value(
+                protocol.display_name(),
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        text(format!("{count} 个模型"))
+                            .text_size(px(12.0))
+                            .text_color(nsh_base::theme().foreground),
+                    )
+                    .child(badge(
+                        if count == 0 { "未暴露" } else { "已暴露" }.to_string(),
+                        if count == 0 { Tone::Muted } else { Tone::Good },
+                    )),
+            ));
+        }
+        body = body.child(view().flex_1()).child(
+            text("协议能力来自供应商模型；故障转移只在同协议目标间发生")
+                .text_size(px(10.0))
+                .text_color(nsh_base::theme().muted_foreground),
+        );
+        components::panel("协议路由", false, view(), body).into_element()
+    })
+}
+
+fn inventory_panel(ui: Rc<Ui>) -> impl IntoElement {
+    let draft = ui.draft;
+    dynamic(move || {
+        let config = draft.with(|draft| draft.config.clone());
+        let exposed = mix_core::route::exposed_models(&config).len();
+        let harnesses = config
+            .agents
+            .iter()
+            .flat_map(|(_, configs)| configs.active())
+            .count();
+        let body = view()
+            .flex_col()
+            .gap_2()
+            .child(key_value(
+                "供应商",
+                text(format!("{} 个上游", config.providers.len()))
+                    .text_size(px(12.0))
+                    .text_color(nsh_base::theme().foreground),
+            ))
+            .child(key_value(
+                "供应商模型",
+                text(format!(
+                    "{} 个",
+                    config
+                        .providers
+                        .values()
+                        .map(|provider| provider.models.len())
+                        .sum::<usize>()
+                ))
+                .text_size(px(12.0))
+                .text_color(nsh_base::theme().foreground),
+            ))
+            .child(key_value(
+                "映射模型",
+                text(format!("{} 个对外模型", config.mapped_models.len()))
+                    .text_size(px(12.0))
+                    .text_color(nsh_base::theme().foreground),
+            ))
+            .child(key_value(
+                "已暴露",
+                text(format!("{exposed} 个"))
+                    .text_size(px(12.0))
+                    .text_color(nsh_base::theme().foreground),
+            ))
+            .child(key_value(
+                "Harness HTTP",
+                text(format!("{harnesses} 套开启"))
+                    .text_size(px(12.0))
+                    .text_color(nsh_base::theme().foreground),
+            ));
+        components::panel("资源概览", false, view(), body).into_element()
+    })
+}
+
+fn agent_panel(ui: Rc<Ui>) -> impl IntoElement {
+    let draft = ui.draft;
+    dynamic(move || {
+        let config = draft.with(|draft| draft.config.clone());
+        let mut body = view().flex_col().gap_2();
+        for kind in mix_core::takeover::AgentKind::all() {
+            let configs = config.agents.get(kind.key());
+            let active = configs.map(|configs| configs.active().count()).unwrap_or(0);
+            let status = match configs {
+                None => "未配置".into(),
+                Some(configs) => match configs.takeover() {
+                    Some(profile) => format!("接管 {}", profile.name),
+                    None if active > 0 => format!("{active} 套 HTTP"),
+                    None => "关闭".into(),
+                },
+            };
+            let tone = match configs {
+                Some(configs) if configs.takeover().is_some() => Tone::Good,
+                Some(_) if active > 0 => Tone::Accent,
+                _ => Tone::Muted,
+            };
+            body = body.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        view()
+                            .w(px(120.0))
+                            .flex_shrink_0()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                text(crate::pages::agents::icon(kind))
+                                    .text_size(px(12.0))
+                                    .text_color(nsh_base::theme().foreground),
+                            )
+                            .child(
+                                text(kind.key())
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
+                                    .text_color(nsh_base::theme().foreground),
+                            ),
+                    )
+                    .child(view().flex_1())
+                    .child(badge(status.to_string(), tone)),
+            );
+        }
+        let keys = crate::keys::short_hint(
+            &ui.gateway.config.load().keys,
+            &[("focus.enter", "进入"), ("focus.back", "返回")],
+        );
+        body = body.child(view().flex_1()).child(
+            text(keys)
+                .text_size(px(11.0))
+                .text_color(nsh_base::theme().muted_foreground),
+        );
+        components::panel("Harness 接管", false, view(), body).into_element()
+    })
+}
+
+fn errors_panel(ui: Rc<Ui>) -> impl IntoElement {
+    let tick = ui.tick;
+    let gateway = ui.gateway.clone();
+    dynamic(move || {
+        let _ = tick.get();
+        let filter = mix_core::logstore::LogFilter {
+            min_status: Some(400),
+            ..Default::default()
+        };
+        let rows = gateway.logs.recent(4, &filter).unwrap_or_default();
+        if rows.is_empty() {
+            return components::panel(
+                "最近错误",
+                false,
+                view(),
+                view().items_center().justify_center().flex_grow(1.0).child(
+                    text("没有错误")
+                        .text_size(px(12.0))
+                        .text_color(nsh_base::theme().muted_foreground),
+                ),
+            )
+            .into_element();
+        }
+        let mut body = view().flex_col().gap_1();
+        for row in rows {
+            body = body.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(badge(
+                        row.status_code.to_string(),
+                        if row.status_code >= 500 {
+                            Tone::Warn
+                        } else {
+                            Tone::Muted
+                        },
+                    ))
+                    .child(
+                        text(row.external_model)
+                            .text_size(px(12.0))
+                            .text_color(nsh_base::theme().foreground),
+                    )
+                    .child(
+                        text(row.error_message.unwrap_or_default())
+                            .text_size(px(11.0))
+                            .text_color(nsh_base::theme().destructive),
+                    )
+                    .child(view().flex_1())
+                    .child(
+                        text(format!("{}ms", row.duration_ms))
+                            .text_size(px(11.0))
+                            .text_color(nsh_base::theme().muted_foreground),
+                    ),
+            );
+        }
+        components::panel("最近错误", false, view(), body).into_element()
+    })
 }

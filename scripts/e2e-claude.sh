@@ -49,7 +49,9 @@ provider = "fake"
 model = "remote"
 
 [agents.claude]
-enabled = true
+[[agents.claude.configs]]
+name = "default"
+status = "takeover"
 mapped_models = ["m"]
 roles = { sonnet = "m", opus = "m", fable = "m", haiku = "m" }
 TOML
@@ -70,7 +72,7 @@ SEED
 MIX_LLM_PROXY_HOME="$STATE" "$BIN" serve >"$WORK/gateway.log" 2>&1 &
 GATEWAY_PID=$!
 for _ in $(seq 1 50); do
-  if curl -s -o /dev/null "http://127.0.0.1:$GATEWAY_PORT/v1/models"; then break; fi
+  if curl -s -o /dev/null "http://127.0.0.1:$GATEWAY_PORT/claude/default/v1/models"; then break; fi
   sleep 0.1
 done
 
@@ -80,7 +82,7 @@ done
 cat >"$CLAUDE_DIR/settings.json" <<JSON
 {
   "env": {
-    "ANTHROPIC_BASE_URL": "http://127.0.0.1:$GATEWAY_PORT",
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:$GATEWAY_PORT/claude/default",
     "ANTHROPIC_AUTH_TOKEN": "PROXY_MANAGED",
     "ANTHROPIC_DEFAULT_SONNET_MODEL": "m",
     "ANTHROPIC_DEFAULT_OPUS_MODEL": "m",
@@ -107,7 +109,7 @@ if command -v claude >/dev/null 2>&1; then
 else
   echo "--- claude CLI not installed; verifying the route directly"
   status=$(curl -s -o "$WORK/response.json" -w "%{http_code}" \
-    -m 30 "http://127.0.0.1:$GATEWAY_PORT/v1/messages" \
+    -m 30 "http://127.0.0.1:$GATEWAY_PORT/claude/default/v1/messages" \
     -H "content-type: application/json" \
     -H "x-api-key: PROXY_MANAGED" \
     -H "anthropic-version: 2023-06-01" \

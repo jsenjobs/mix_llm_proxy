@@ -44,7 +44,9 @@ provider = "fake"
 model = "remote"
 
 [agents.dsh]
-enabled = true
+[[agents.dsh.configs]]
+name = "default"
+status = "takeover"
 mapped_models = ["m"]
 roles = { default = "m" }
 TOML
@@ -65,7 +67,7 @@ SEED
 MIX_LLM_PROXY_HOME="$STATE" "$BIN" serve >"$WORK/gateway.log" 2>&1 &
 GATEWAY_PID=$!
 for _ in $(seq 1 50); do
-  if curl -s -o /dev/null "http://127.0.0.1:$GATEWAY_PORT/v1/models"; then break; fi
+  if curl -s -o /dev/null "http://127.0.0.1:$GATEWAY_PORT/dsh/default/v1/models"; then break; fi
   sleep 0.1
 done
 
@@ -94,7 +96,7 @@ cat >"$DSH_HOME/profiles/tui/cordis.patch.yml" <<YAML
       mix-llm-proxy:
         api: anthropic-messages
         displayName: mix-llm-proxy
-        baseURL: http://127.0.0.1:$GATEWAY_PORT/v1
+        baseURL: http://127.0.0.1:$GATEWAY_PORT/dsh/default/v1
         apiKeyEnv: MIX_LLM_PROXY_API_KEY
         models:
           - id: m
@@ -141,7 +143,7 @@ fi
 # Exercise the route over HTTP with the token the dsh takeover writes,
 # whichever way the config was checked above.
 status=$(curl -s -o "$WORK/response.json" -w "%{http_code}" \
-  -m 30 "http://127.0.0.1:$GATEWAY_PORT/v1/messages" \
+  -m 30 "http://127.0.0.1:$GATEWAY_PORT/dsh/default/v1/messages" \
   -H "content-type: application/json" \
   -H "x-api-key: PROXY_MANAGED" \
   -H "anthropic-version: 2023-06-01" \

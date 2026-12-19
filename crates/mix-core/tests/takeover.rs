@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use mix_core::config::{AgentConfig, Config, MappedModel, Target};
+use mix_core::config::{AgentConfig, Config, HarnessConfigs, HarnessStatus, MappedModel, Target};
 use mix_core::takeover::{self, AgentKind, TakeoverPaths, TakeoverStatus};
 
 fn setup() -> (tempfile::TempDir, TakeoverPaths, Config) {
@@ -14,6 +14,20 @@ fn setup() -> (tempfile::TempDir, TakeoverPaths, Config) {
     fs::create_dir_all(home.join(".dsh-tui")).unwrap();
     fs::create_dir_all(home.join(".claude")).unwrap();
     fs::create_dir_all(home.join(".config/opencode")).unwrap();
+    fs::create_dir_all(home.join(".gemini")).unwrap();
+    fs::create_dir_all(home.join(".hermes")).unwrap();
+    fs::create_dir_all(home.join(".openclaw")).unwrap();
+    fs::create_dir_all(home.join(".pi/agent")).unwrap();
+    fs::create_dir_all(home.join(".workbuddy")).unwrap();
+    fs::create_dir_all(home.join(".codebuddy")).unwrap();
+    fs::create_dir_all(home.join(".kimi-code")).unwrap();
+    fs::create_dir_all(home.join(".grok")).unwrap();
+    fs::create_dir_all(home.join(".minimax")).unwrap();
+    fs::create_dir_all(home.join(".omp/agent")).unwrap();
+    fs::create_dir_all(home.join(".qoder")).unwrap();
+    fs::create_dir_all(home.join(".copilot")).unwrap();
+    fs::create_dir_all(home.join(".zcode/v2")).unwrap();
+    fs::create_dir_all(home.join(".gemini/config")).unwrap();
     let paths = TakeoverPaths {
         home: home.clone(),
         state: dir.path().join("state"),
@@ -27,50 +41,58 @@ fn setup() -> (tempfile::TempDir, TakeoverPaths, Config) {
         },
     );
     let mut model = MappedModel::default();
-    model.responses = vec![Target {
+    model.targets = vec![Target {
         provider: "p".into(),
         model: "remote".into(),
+        ..Target::default()
     }];
     model.context_window = Some(1_000_000);
     config.mapped_models.insert("m".into(), model);
-    config.agents.codex = AgentConfig {
-        enabled: true,
-        mapped_models: vec!["m".into()],
-        roles: [("default".to_string(), "m".to_string())].into_iter().collect(),
-        ..Default::default()
-    };
-    config.agents.dsh = AgentConfig {
-        enabled: true,
-        mapped_models: vec!["m".into()],
-        roles: [("default".to_string(), "m".to_string())].into_iter().collect(),
-        ..Default::default()
-    };
-    // claude and opencode speak messages; give the model a messages chain.
-    let mut messages = MappedModel::default();
-    messages.messages = vec![Target {
-        provider: "p".into(),
-        model: "remote".into(),
-    }];
-    messages.context_window = Some(1_000_000);
-    config.mapped_models.insert("m".into(), messages);
-    config.agents.claude = AgentConfig {
-        enabled: true,
-        mapped_models: vec!["m".into()],
-        roles: [("sonnet".to_string(), "m".to_string())]
-            .into_iter()
-            .collect(),
-        ..Default::default()
-    };
-    config.agents.opencode = AgentConfig {
-        enabled: true,
-        mapped_models: vec!["m".into()],
-        roles: [("default".to_string(), "m".to_string())].into_iter().collect(),
-        ..Default::default()
-    };
+    for (harness, role) in [
+        ("codex", "default"),
+        ("dsh", "default"),
+        ("claude", "sonnet"),
+        ("opencode", "default"),
+        ("gemini", "default"),
+        ("hermes", "default"),
+        ("openclaw", "default"),
+        ("pi", ""),
+        ("workbuddy", ""),
+        ("codebuddy", ""),
+        ("kimi", "default"),
+        ("grokbuild", "default"),
+        ("mcode", ""),
+        ("omp", ""),
+        ("qoder", "default"),
+        ("copilot", ""),
+        ("zcode", "default"),
+        ("agy", ""),
+    ] {
+        config.agents.set(harness, one_profile(role, "m"));
+    }
     (dir, paths, config)
 }
 
-const ORIGINAL_CODEX: &str = "model_provider = \"ccr\"\nmodel = \"ds\"\n\n[mcp_servers.x]\ncommand = \"y\"\n";
+fn one_profile(role: &str, model: &str) -> HarnessConfigs {
+    HarnessConfigs {
+        configs: vec![AgentConfig {
+            name: "default".into(),
+            status: HarnessStatus::Takeover,
+            mapped_models: vec![model.into()],
+            roles: if role.is_empty() {
+                Default::default()
+            } else {
+                [(role.to_string(), model.to_string())]
+                    .into_iter()
+                    .collect()
+            },
+            ..AgentConfig::default()
+        }],
+    }
+}
+
+const ORIGINAL_CODEX: &str =
+    "model_provider = \"ccr\"\nmodel = \"ds\"\n\n[mcp_servers.x]\ncommand = \"y\"\n";
 
 #[test]
 fn codex_apply_is_idempotent_and_refuses_foreign_top_level_keys() {
@@ -80,7 +102,10 @@ fn codex_apply_is_idempotent_and_refuses_foreign_top_level_keys() {
     // Conflict: someone else owns model_provider.
     let error = takeover::apply(&paths, &config, AgentKind::Codex).unwrap_err();
     assert!(error.to_string().contains("conflict"), "{error}");
-    assert_eq!(fs::read_to_string(&file).unwrap(), "model_provider = \"ccr\"\n");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "model_provider = \"ccr\"\n"
+    );
 
     // A clean file applies, and applying twice changes nothing.
     fs::write(&file, "").unwrap();
@@ -89,7 +114,7 @@ fn codex_apply_is_idempotent_and_refuses_foreign_top_level_keys() {
     takeover::apply(&paths, &config, AgentKind::Codex).unwrap();
     assert_eq!(first, fs::read_to_string(&file).unwrap());
     assert_eq!(first.matches("# BEGIN mix_llm_proxy managed").count(), 1);
-    assert!(first.contains("base_url = \"http://127.0.0.1:15722/v1\""));
+    assert!(first.contains("base_url = \"http://127.0.0.1:15722/codex/default/v1\""));
     assert!(first.contains("wire_api = \"responses\""));
     assert!(first.contains("model = \"m\""));
 
@@ -97,13 +122,21 @@ fn codex_apply_is_idempotent_and_refuses_foreign_top_level_keys() {
     let drifted = first.replace("127.0.0.1:15722", "127.0.0.1:9999");
     fs::write(&file, drifted).unwrap();
     assert_eq!(
-        takeover::status_all(&paths, &config).iter().find(|(k, _)| *k == AgentKind::Codex).unwrap().1,
+        takeover::status_all(&paths, &config)
+            .iter()
+            .find(|(k, _)| *k == AgentKind::Codex)
+            .unwrap()
+            .1,
         TakeoverStatus::Drifted
     );
     // Restoring the desired content fixes it.
     takeover::apply(&paths, &config, AgentKind::Codex).unwrap();
     assert_eq!(
-        takeover::status_all(&paths, &config).iter().find(|(k, _)| *k == AgentKind::Codex).unwrap().1,
+        takeover::status_all(&paths, &config)
+            .iter()
+            .find(|(k, _)| *k == AgentKind::Codex)
+            .unwrap()
+            .1,
         TakeoverStatus::Applied
     );
     let _ = &mut config;
@@ -135,7 +168,10 @@ fn claude_apply_edits_only_the_env_block_and_revert_restores() {
     takeover::apply(&paths, &config, AgentKind::Claude).unwrap();
     let applied: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-    assert_eq!(applied["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:15722");
+    assert_eq!(
+        applied["env"]["ANTHROPIC_BASE_URL"],
+        "http://127.0.0.1:15722/claude/default"
+    );
     assert_eq!(applied["env"]["ANTHROPIC_AUTH_TOKEN"], "PROXY_MANAGED");
     // The configured sonnet role wins; the rest fall back to the single
     // mapped model, so every built-in role is routed.
@@ -193,12 +229,18 @@ fn opencode_apply_adds_a_provider_and_selects_its_model() {
         serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
     let ours = &applied["provider"]["mix-llm-proxy"];
     assert_eq!(ours["npm"], "@ai-sdk/openai-compatible");
-    assert_eq!(ours["options"]["baseURL"], "http://127.0.0.1:15722/v1");
+    assert_eq!(
+        ours["options"]["baseURL"],
+        "http://127.0.0.1:15722/opencode/default/v1"
+    );
     assert_eq!(ours["options"]["apiKey"], "PROXY_MANAGED");
     assert!(ours["models"]["m"].is_object(), "{applied}");
     assert_eq!(applied["model"], "mix-llm-proxy/m");
     // The user's own provider stays.
-    assert_eq!(applied["provider"]["mine"]["options"]["baseURL"], "https://mine");
+    assert_eq!(
+        applied["provider"]["mine"]["options"]["baseURL"],
+        "https://mine"
+    );
     assert_eq!(
         takeover::status_all(&paths, &config)
             .iter()
@@ -217,15 +259,25 @@ fn dsh_apply_writes_route_credentials_and_model_choice() {
     let patch = paths.dsh_profile_patch("tui");
     fs::write(&patch, "[]\n").unwrap();
     let model_file = paths.dsh_tui_model();
-    fs::write(&model_file, "{\"provider\": \"opencode\", \"model\": \"deepseek-v4.1-flash\"}").unwrap();
+    fs::write(
+        &model_file,
+        "{\"provider\": \"opencode\", \"model\": \"deepseek-v4.1-flash\"}",
+    )
+    .unwrap();
 
     takeover::apply(&paths, &config, AgentKind::Dsh).unwrap();
     let patch_text = fs::read_to_string(&patch).unwrap();
     assert!(patch_text.contains("mix-llm-proxy"));
-    assert!(patch_text.contains("http://127.0.0.1:15722/v1"), "{patch_text}");
+    assert!(
+        patch_text.contains("http://127.0.0.1:15722/dsh/default/v1"),
+        "{patch_text}"
+    );
     assert!(patch_text.contains("anthropic-messages"));
     assert!(patch_text.contains("MIX_LLM_PROXY_API_KEY"));
-    assert!(patch_text.contains("models:"), "manual routes need a model list:\n{patch_text}");
+    assert!(
+        patch_text.contains("models:"),
+        "manual routes need a model list:\n{patch_text}"
+    );
     assert!(patch_text.contains("id: m"));
     // The tui choice file decides what dsh-tui actually uses.
     let model_json: serde_json::Value =
@@ -235,7 +287,11 @@ fn dsh_apply_writes_route_credentials_and_model_choice() {
     let credentials = fs::read_to_string(paths.dsh_credentials()).unwrap();
     assert!(credentials.contains("MIX_LLM_PROXY_API_KEY"));
     assert_eq!(
-        takeover::status_all(&paths, &config).iter().find(|(k, _)| *k == AgentKind::Dsh).unwrap().1,
+        takeover::status_all(&paths, &config)
+            .iter()
+            .find(|(k, _)| *k == AgentKind::Dsh)
+            .unwrap()
+            .1,
         TakeoverStatus::Applied
     );
 }
@@ -251,7 +307,7 @@ fn dsh_refuses_js_tags_and_missing_profiles() {
     assert_eq!(fs::read_to_string(&patch).unwrap(), before);
 
     let mut config = config.clone();
-    config.agents.dsh.profiles = vec!["missing".into()];
+    config.agents.get_mut("dsh").unwrap().configs[0].profiles = vec!["missing".into()];
     let error = takeover::apply(&paths, &config, AgentKind::Dsh).unwrap_err();
     assert!(error.to_string().contains("not installed"), "{error}");
 }
@@ -262,8 +318,14 @@ fn dsh_revert_restores_all_three_files() {
     let patch = paths.dsh_profile_patch("tui");
     let originals: Vec<(PathBuf, String)> = vec![
         (patch.clone(), "[]\n".to_string()),
-        (paths.dsh_credentials(), "version: 1\nrecords: {}\n".to_string()),
-        (paths.dsh_tui_model(), "{\"provider\":\"opencode\"}".to_string()),
+        (
+            paths.dsh_credentials(),
+            "version: 1\nrecords: {}\n".to_string(),
+        ),
+        (
+            paths.dsh_tui_model(),
+            "{\"provider\":\"opencode\"}".to_string(),
+        ),
     ];
     for (path, text) in &originals {
         fs::write(path, text).unwrap();
@@ -271,7 +333,12 @@ fn dsh_revert_restores_all_three_files() {
     takeover::apply(&paths, &config, AgentKind::Dsh).unwrap();
     takeover::revert(&paths, AgentKind::Dsh).unwrap();
     for (path, text) in &originals {
-        assert_eq!(&fs::read_to_string(path).unwrap(), text, "{}", path.display());
+        assert_eq!(
+            &fs::read_to_string(path).unwrap(),
+            text,
+            "{}",
+            path.display()
+        );
     }
 }
 
@@ -281,8 +348,245 @@ fn status_reports_not_installed_for_missing_dsh() {
     let _ = &config;
     fs::remove_dir_all(paths.home.join(".dsh")).unwrap();
     assert_eq!(
-        takeover::status_all(&paths, &config).iter().find(|(k, _)| *k == AgentKind::Dsh).unwrap().1,
+        takeover::status_all(&paths, &config)
+            .iter()
+            .find(|(k, _)| *k == AgentKind::Dsh)
+            .unwrap()
+            .1,
         TakeoverStatus::NotInstalled
     );
     let _ = dir;
+}
+
+#[test]
+fn openclaw_apply_adds_provider_and_primary_model() {
+    let (_dir, paths, config) = setup();
+    let file = paths.openclaw_config();
+    let original = r#"{
+  "models": {
+    "providers": {
+      "mine": { "baseUrl": "https://mine", "api": "openai-completions" }
+    }
+  }
+}"#;
+    fs::write(&file, original).unwrap();
+    takeover::apply(&paths, &config, AgentKind::Openclaw).unwrap();
+    let applied: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let ours = &applied["models"]["providers"]["mix-llm-proxy"];
+    assert_eq!(
+        ours["baseUrl"],
+        "http://127.0.0.1:15722/openclaw/default/v1"
+    );
+    assert_eq!(ours["api"], "openai-completions");
+    assert_eq!(ours["apiKey"], "PROXY_MANAGED");
+    assert_eq!(ours["models"][0]["id"], "m");
+    assert_eq!(
+        applied["agents"]["defaults"]["model"]["primary"],
+        "mix-llm-proxy/m"
+    );
+    assert_eq!(
+        applied["models"]["providers"]["mine"]["baseUrl"],
+        "https://mine"
+    );
+    assert_eq!(
+        takeover::status_all(&paths, &config)
+            .iter()
+            .find(|(k, _)| *k == AgentKind::Openclaw)
+            .unwrap()
+            .1,
+        TakeoverStatus::Applied
+    );
+    takeover::revert(&paths, AgentKind::Openclaw).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+}
+
+#[test]
+fn pi_apply_adds_only_its_additive_provider() {
+    let (_dir, paths, config) = setup();
+    let file = paths.pi_models();
+    let original = r#"{
+  "providers": {
+    "mine": { "baseUrl": "https://mine", "api": "openai-completions", "models": [] }
+  }
+}"#;
+    fs::write(&file, original).unwrap();
+    takeover::apply(&paths, &config, AgentKind::Pi).unwrap();
+    let applied: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let ours = &applied["providers"]["mix-llm-proxy"];
+    assert_eq!(ours["baseUrl"], "http://127.0.0.1:15722/pi/default/v1");
+    assert_eq!(ours["api"], "openai-completions");
+    assert_eq!(ours["models"][0]["id"], "m");
+    assert_eq!(applied["providers"]["mine"]["baseUrl"], "https://mine");
+    assert_eq!(
+        takeover::status_all(&paths, &config)
+            .iter()
+            .find(|(k, _)| *k == AgentKind::Pi)
+            .unwrap()
+            .1,
+        TakeoverStatus::Applied
+    );
+    takeover::revert(&paths, AgentKind::Pi).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+}
+
+#[test]
+fn hermes_apply_writes_provider_and_default_model() {
+    let (_dir, paths, config) = setup();
+    let file = paths.hermes_config();
+    let original = "custom_providers:\n- name: mine\n  base_url: https://mine\n  api_key: mine\n  model: old\n  models:\n    old:\n      name: old\nmodel:\n  provider: mine\n  default: old\n";
+    fs::write(&file, original).unwrap();
+    takeover::apply(&paths, &config, AgentKind::Hermes).unwrap();
+    let applied: serde_yaml::Value =
+        serde_yaml::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let ours = applied["custom_providers"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"].as_str() == Some("mix-llm-proxy"))
+        .unwrap();
+    assert_eq!(ours["base_url"], "http://127.0.0.1:15722/hermes/default/v1");
+    assert_eq!(ours["api_key"], "PROXY_MANAGED");
+    assert_eq!(ours["model"], "m");
+    assert!(ours["models"]["m"].is_mapping());
+    assert_eq!(applied["model"]["provider"], "mix-llm-proxy");
+    assert_eq!(applied["model"]["default"], "m");
+    assert_eq!(
+        takeover::status_all(&paths, &config)
+            .iter()
+            .find(|(k, _)| *k == AgentKind::Hermes)
+            .unwrap()
+            .1,
+        TakeoverStatus::Applied
+    );
+    takeover::revert(&paths, AgentKind::Hermes).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+}
+
+#[test]
+fn gemini_apply_writes_native_gateway_env_and_restores() {
+    let (_dir, paths, config) = setup();
+    let file = paths.gemini_env();
+    let original = "USER_SETTING=keep\nGEMINI_MODEL=old\n";
+    fs::write(&file, original).unwrap();
+    takeover::apply(&paths, &config, AgentKind::Gemini).unwrap();
+    let applied = fs::read_to_string(&file).unwrap();
+    assert!(applied.contains("USER_SETTING=keep"));
+    assert!(applied.contains("GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:15722/gemini/default"));
+    assert!(applied.contains("GEMINI_API_KEY=PROXY_MANAGED"));
+    assert!(applied.contains("GEMINI_MODEL=m"));
+    assert_eq!(
+        takeover::status_all(&paths, &config)
+            .iter()
+            .find(|(k, _)| *k == AgentKind::Gemini)
+            .unwrap()
+            .1,
+        TakeoverStatus::Applied
+    );
+    takeover::revert(&paths, AgentKind::Gemini).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+}
+
+#[test]
+fn workbuddy_apply_adds_managed_custom_models_and_restores() {
+    let (_dir, paths, config) = setup();
+    let file = paths.workbuddy_models();
+    let original = r#"{
+  "models": [{"id": "mine", "url": "https://mine/v1/chat/completions"}],
+  "extra": true
+}"#;
+    fs::write(&file, original).unwrap();
+    takeover::apply(&paths, &config, AgentKind::Workbuddy).unwrap();
+    let applied: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let ours = applied["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["ccSwitchProviderId"] == "mix-llm-proxy")
+        .unwrap();
+    assert_eq!(ours["id"], "m");
+    assert_eq!(
+        ours["url"],
+        "http://127.0.0.1:15722/workbuddy/default/v1/chat/completions"
+    );
+    assert_eq!(ours["apiKey"], "PROXY_MANAGED");
+    assert!(
+        applied["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["id"] == "mine")
+    );
+    assert_eq!(applied["extra"], true);
+    assert_eq!(
+        takeover::status_all(&paths, &config)
+            .iter()
+            .find(|(k, _)| *k == AgentKind::Workbuddy)
+            .unwrap()
+            .1,
+        TakeoverStatus::Applied
+    );
+    takeover::revert(&paths, AgentKind::Workbuddy).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+}
+
+#[test]
+fn codebuddy_apply_adds_managed_custom_models_and_restores() {
+    let (_dir, paths, config) = setup();
+    let file = paths.codebuddy_models();
+    let original =
+        r#"{"models":[{"id":"mine","url":"https://mine/v1/chat/completions"}],"extra":1}"#;
+    fs::write(&file, original).unwrap();
+    takeover::apply(&paths, &config, AgentKind::Codebuddy).unwrap();
+    let applied: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let ours = applied["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["ccSwitchProviderId"] == "mix-llm-proxy")
+        .unwrap();
+    assert_eq!(ours["id"], "m");
+    assert_eq!(
+        ours["url"],
+        "http://127.0.0.1:15722/codebuddy/default/v1/chat/completions"
+    );
+    assert_eq!(applied["extra"], 1);
+    assert_eq!(
+        takeover::status_all(&paths, &config)
+            .iter()
+            .find(|(k, _)| *k == AgentKind::Codebuddy)
+            .unwrap()
+            .1,
+        TakeoverStatus::Applied
+    );
+    takeover::revert(&paths, AgentKind::Codebuddy).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+}
+
+#[test]
+fn latest_ccswitch_harness_adapters_write_their_native_configs() {
+    let (_dir, paths, config) = setup();
+    for kind in [
+        AgentKind::Kimi,
+        AgentKind::Grokbuild,
+        AgentKind::Mcode,
+        AgentKind::Omp,
+        AgentKind::Qoder,
+        AgentKind::Copilot,
+        AgentKind::Zcode,
+        AgentKind::Agy,
+    ] {
+        takeover::apply(&paths, &config, kind)
+            .unwrap_or_else(|error| panic!("{} apply failed: {error}", kind.display_name()));
+        let status = takeover::status_all(&paths, &config)
+            .iter()
+            .find(|(candidate, _)| *candidate == kind)
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(status, TakeoverStatus::Applied, "{}", kind.display_name());
+    }
 }

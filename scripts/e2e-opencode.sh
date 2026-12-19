@@ -45,9 +45,11 @@ provider = "fake"
 model = "remote"
 
 [agents.opencode]
-enabled = true
+[[agents.opencode.configs]]
+name = "default"
+status = "takeover"
 mapped_models = ["m"]
-[agents.opencode.roles]
+[agents.opencode.configs.roles]
 default = "m"
 TOML
 
@@ -67,9 +69,20 @@ SEED
 MIX_LLM_PROXY_HOME="$STATE" "$BIN" serve >"$WORK/gateway.log" 2>&1 &
 GATEWAY_PID=$!
 for _ in $(seq 1 50); do
-  if curl -s -o /dev/null "http://127.0.0.1:$GATEWAY_PORT/v1/models"; then break; fi
+  if curl -s -o /dev/null "http://127.0.0.1:$GATEWAY_PORT/opencode/default/v1/models"; then break; fi
   sleep 0.1
 done
+
+# The gateway's model endpoint must expose the mapped model before opencode is
+# asked to discover and use it.
+curl -fsS "http://127.0.0.1:$GATEWAY_PORT/opencode/default/v1/models" >"$WORK/models.json"
+python3 - "$WORK/models.json" <<'PY'
+import json, sys
+payload = json.load(open(sys.argv[1]))
+ids = [item["id"] for item in payload["data"]]
+assert "m" in ids, ids
+print("gateway models:", ids)
+PY
 
 # Write opencode's config through the gateway's takeover code path: we seed
 # a minimal file and let `opencode` itself talk to the gateway. The managed
@@ -82,7 +95,7 @@ cat >"$OC_DIR/opencode.json" <<JSON
       "name": "mix-llm-proxy",
       "npm": "@ai-sdk/openai-compatible",
       "options": {
-        "baseURL": "http://127.0.0.1:$GATEWAY_PORT/v1",
+        "baseURL": "http://127.0.0.1:$GATEWAY_PORT/opencode/default/v1",
         "apiKey": "PROXY_MANAGED",
         "setCacheKey": true
       },
@@ -94,7 +107,18 @@ cat >"$OC_DIR/opencode.json" <<JSON
 JSON
 
 set +e
-HOME="$HOME_DIR" OPENCODE_CONFIG_DIR="$OC_DIR" timeout 120 opencode run \
+HOME="$HOME_DIR" OPENCODE_CONFIG_DIR="$OC_DIR" timeout 60 opencode --standalone models </dev/null >"$WORK/opencode-models.out" 2>&1
+MODELS_STATUS=$?
+set -e
+echo "--- opencode models exit: $MODELS_STATUS"
+tail -20 "$WORK/opencode-models.out"
+if [[ "$MODELS_STATUS" -ne 0 ]] || ! grep -q 'mix-llm-proxy/m' "$WORK/opencode-models.out"; then
+  echo "FAIL: opencode did not discover mix-llm-proxy/m"
+  exit 1
+fi
+
+set +e
+HOME="$HOME_DIR" OPENCODE_CONFIG_DIR="$OC_DIR" timeout 120 opencode --standalone run \
   --format json "say pong" </dev/null >"$WORK/opencode.out" 2>&1
 OC_STATUS=$?
 set -e
@@ -110,12 +134,20 @@ fi
 python3 - "$STATE/mix-llm-proxy.db" <<'PY'
 import sqlite3, sys
 rows = sqlite3.connect(sys.argv[1]).execute(
-    "SELECT status_code, final_provider, protocol FROM requests ORDER BY started_at_ms DESC LIMIT 1"
+    "SELECT status_code, final_provider, protocol, started_at_ms, harness, config_name, client, "
+    "input_tokens, output_tokens FROM requests ORDER BY started_at_ms DESC LIMIT 1"
 ).fetchall()
-status, provider, protocol = rows[0]
-print(f"log: status={status} provider={provider} protocol={protocol}")
+status, provider, protocol, started, harness, profile, client, input_tokens, output_tokens = rows[0]
+print(
+    f"log: status={status} provider={provider} protocol={protocol} "
+    f"harness={harness}/{profile} client={client} tokens={input_tokens}/{output_tokens}"
+)
 assert status == 200, status
 assert provider == "fake", provider
 assert protocol == "chat", protocol
+assert started > 0, started
+assert (harness, profile) == ("opencode", "default"), (harness, profile)
+assert client == "opencode", client
+assert (input_tokens, output_tokens) == (3, 1), (input_tokens, output_tokens)
 PY
 echo "PASS: opencode"

@@ -14,6 +14,7 @@ use mix_core::protocol::Protocol;
 use mix_core::route::{self, ResolvedTarget};
 use mix_core::script::{ScriptInput, Scripts};
 use mix_core::sse::{self, SseClass, SseEvent, SseSplitter, Usage};
+use mix_core::takeover::AgentKind;
 use serde_json::Value;
 
 use crate::AppState;
@@ -29,6 +30,14 @@ pub struct AttemptLog {
     pub error_message: Option<String>,
     pub first_token_ms: Option<i64>,
     pub duration_ms: i64,
+    pub request_body: Option<String>,
+    pub response_body: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct FailureIo {
+    request_body: String,
+    response_body: Option<String>,
 }
 
 pub enum FinalBody {
@@ -60,10 +69,20 @@ pub struct RequestContext {
     pub started_at_ms: i64,
     pub client: Option<String>,
     pub session_id: Option<String>,
+    pub harness: Option<AgentKind>,
+    pub config_name: Option<String>,
+    /// Gemini native action, e.g. `models/gemini-2.5-flash:generateContent`.
+    pub action: Option<String>,
+    pub query: Option<String>,
 }
 
 impl RequestContext {
-    pub fn new(protocol: Protocol, external_model: String, stream: bool, inbound: &HeaderMap) -> Self {
+    pub fn new(
+        protocol: Protocol,
+        external_model: String,
+        stream: bool,
+        inbound: &HeaderMap,
+    ) -> Self {
         Self {
             request_id: new_request_id(),
             protocol,
@@ -75,6 +94,10 @@ impl RequestContext {
                 .get("x-opencode-session")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string),
+            harness: None,
+            config_name: None,
+            action: None,
+            query: None,
         }
     }
 }
@@ -98,13 +121,25 @@ pub fn now_ms() -> i64 {
 }
 
 fn client_from_ua(headers: &HeaderMap) -> Option<String> {
-    let ua = headers.get("user-agent")?.to_str().ok()?.to_ascii_lowercase();
+    let ua = headers
+        .get("user-agent")?
+        .to_str()
+        .ok()?
+        .to_ascii_lowercase();
     if ua.contains("codex") {
         Some("codex".into())
     } else if ua.contains("dsh") {
         Some("dsh".into())
     } else if ua.contains("claude") {
         Some("claude".into())
+    } else if ua.contains("opencode") {
+        Some("opencode".into())
+    } else if ua.contains("openclaw") {
+        Some("openclaw".into())
+    } else if ua.contains("hermes") {
+        Some("hermes".into())
+    } else if ua.contains("pi-coding") || ua.starts_with("pi/") {
+        Some("pi".into())
     } else {
         None
     }
@@ -163,11 +198,29 @@ pub async fn execute(
 ) -> Result<FinalResponse, FinalError> {
     let config = state.config.load_full();
     let protocol = ctx.protocol;
-    let Some(chain) = route::resolve(&config, protocol, &ctx.external_model) else {
-        let available: Vec<String> = route::exposed_models_for(&config, protocol)
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
+    let scoped = ctx
+        .harness
+        .zip(ctx.config_name.as_deref())
+        .map(|(kind, profile)| (kind, profile.to_string()));
+    let resolved = match &scoped {
+        Some((kind, profile)) => {
+            route::resolve_profile(&config, *kind, profile, protocol, &ctx.external_model)
+        }
+        None => route::resolve(&config, protocol, &ctx.external_model),
+    };
+    let Some(chain) = resolved else {
+        let available: Vec<String> = match &scoped {
+            Some((kind, profile)) => {
+                route::exposed_models_for_profile(&config, *kind, profile, protocol)
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect()
+            }
+            None => route::exposed_models_for(&config, protocol)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect(),
+        };
         return Err(FinalError {
             status: StatusCode::BAD_REQUEST,
             message: route::model_not_exposed_message(protocol, &available),
@@ -190,6 +243,7 @@ pub async fn execute(
     for (index, target) in chain.iter().take(limit).enumerate() {
         let attempt_number = index as u32 + 1;
         let started = Instant::now();
+        let mut attempt_io: Option<FailureIo> = None;
         {
             let mut circuits = state.circuits.lock().unwrap();
             if circuits.is_open(&target.provider, Instant::now()) {
@@ -203,6 +257,8 @@ pub async fn execute(
                     error_message: error.clone(),
                     first_token_ms: None,
                     duration_ms: 0,
+                    request_body: None,
+                    response_body: None,
                 });
                 last_errors.push(format!(
                     "{}: {}",
@@ -217,7 +273,18 @@ pub async fn execute(
             continue;
         };
         let outcome = attempt_target(
-            state, &config, &scripts, provider, protocol, target, headers, payload, ctx,
+            state,
+            &config,
+            &scripts,
+            provider,
+            protocol,
+            target,
+            headers,
+            payload,
+            ctx,
+            attempt_number,
+            target.log_io_on_failure,
+            &mut attempt_io,
         )
         .await;
         let duration = started.elapsed().as_millis() as i64;
@@ -237,12 +304,21 @@ pub async fn execute(
                     error_message: None,
                     first_token_ms: None,
                     duration_ms: duration,
+                    request_body: None,
+                    response_body: None,
                 });
                 log_attempts(&writer, ctx, &attempts);
                 write_request(
-                    &writer, ctx, response.status.as_u16() as i32,
-                    Some(&target.provider), Some(&target.model), &attempts,
-                    None, usage.as_ref(), None, now_ms() - ctx.started_at_ms,
+                    &writer,
+                    ctx,
+                    response.status.as_u16() as i32,
+                    Some(&target.provider),
+                    Some(&target.model),
+                    &attempts,
+                    None,
+                    usage.as_ref(),
+                    None,
+                    now_ms() - ctx.started_at_ms,
                 );
                 return Ok(FinalResponse {
                     status: response.status,
@@ -282,6 +358,8 @@ pub async fn execute(
                     error_message: None,
                     first_token_ms,
                     duration_ms: duration,
+                    request_body: None,
+                    response_body: None,
                 });
                 log_attempts(&writer, ctx, &attempts);
                 let commit_info = CommitInfo {
@@ -317,12 +395,21 @@ pub async fn execute(
                     error_message: None,
                     first_token_ms: None,
                     duration_ms: duration,
+                    request_body: attempt_io.as_ref().map(|io| io.request_body.clone()),
+                    response_body: attempt_io.as_ref().and_then(|io| io.response_body.clone()),
                 });
                 log_attempts(&writer, ctx, &attempts);
                 write_request(
-                    &writer, ctx, response.status.as_u16() as i32,
-                    Some(&target.provider), Some(&target.model), &attempts,
-                    None, None, None, now_ms() - ctx.started_at_ms,
+                    &writer,
+                    ctx,
+                    response.status.as_u16() as i32,
+                    Some(&target.provider),
+                    Some(&target.model),
+                    &attempts,
+                    None,
+                    None,
+                    None,
+                    now_ms() - ctx.started_at_ms,
                 );
                 return Ok(FinalResponse {
                     status: response.status,
@@ -331,7 +418,11 @@ pub async fn execute(
                     attempts,
                 });
             }
-            Err(AttemptFailure::Stop { status, message, outcome }) => {
+            Err(AttemptFailure::Stop {
+                status,
+                message,
+                outcome,
+            }) => {
                 attempts.push(AttemptLog {
                     attempt: attempt_number,
                     provider: target.provider.clone(),
@@ -341,16 +432,33 @@ pub async fn execute(
                     error_message: Some(message.clone()),
                     first_token_ms: None,
                     duration_ms: duration,
+                    request_body: attempt_io.as_ref().map(|io| io.request_body.clone()),
+                    response_body: attempt_io.as_ref().and_then(|io| io.response_body.clone()),
                 });
                 log_attempts(&writer, ctx, &attempts);
                 write_request(
-                    &writer, ctx, status.as_u16() as i32,
-                    Some(&target.provider), Some(&target.model), &attempts,
-                    Some(&message), None, None, now_ms() - ctx.started_at_ms,
+                    &writer,
+                    ctx,
+                    status.as_u16() as i32,
+                    Some(&target.provider),
+                    Some(&target.model),
+                    &attempts,
+                    Some(&message),
+                    None,
+                    None,
+                    now_ms() - ctx.started_at_ms,
                 );
-                return Err(FinalError { status, message, attempts });
+                return Err(FinalError {
+                    status,
+                    message,
+                    attempts,
+                });
             }
-            Err(AttemptFailure::Transfer { status, outcome, error }) => {
+            Err(AttemptFailure::Transfer {
+                status,
+                outcome,
+                error,
+            }) => {
                 attempts.push(AttemptLog {
                     attempt: attempt_number,
                     provider: target.provider.clone(),
@@ -360,9 +468,13 @@ pub async fn execute(
                     error_message: error.clone(),
                     first_token_ms: None,
                     duration_ms: duration,
+                    request_body: attempt_io.as_ref().map(|io| io.request_body.clone()),
+                    response_body: attempt_io.as_ref().and_then(|io| io.response_body.clone()),
                 });
                 state.circuits.lock().unwrap().record_failure(
-                    &target.provider, Instant::now(), error.clone(),
+                    &target.provider,
+                    Instant::now(),
+                    error.clone(),
                 );
                 if let Some(error) = error {
                     last_errors.push(format!("{}: {error}", target.provider));
@@ -375,17 +487,29 @@ pub async fn execute(
     let summary = if all_open {
         format!(
             "all providers for `{}` ({}) are cooling down after failures: {}",
-            ctx.external_model, protocol.key(), last_errors.join("; ")
+            ctx.external_model,
+            protocol.key(),
+            last_errors.join("; ")
         )
     } else {
         format!(
             "all providers failed for `{}` ({}): {}",
-            ctx.external_model, protocol.key(), last_errors.join("; ")
+            ctx.external_model,
+            protocol.key(),
+            last_errors.join("; ")
         )
     };
     write_request(
-        &writer, ctx, 503, None, None, &attempts,
-        Some(&summary), None, None, now_ms() - ctx.started_at_ms,
+        &writer,
+        ctx,
+        503,
+        None,
+        None,
+        &attempts,
+        Some(&summary),
+        None,
+        None,
+        now_ms() - ctx.started_at_ms,
     );
     Err(FinalError {
         status: StatusCode::SERVICE_UNAVAILABLE,
@@ -405,10 +529,19 @@ async fn attempt_target(
     inbound: &HeaderMap,
     payload: &Value,
     ctx: &RequestContext,
+    attempt: u32,
+    capture_io: bool,
+    failure_io: &mut Option<FailureIo>,
 ) -> Result<AttemptOutcome, AttemptFailure> {
     let mut body = payload.clone();
-    body["model"] = Value::String(target.model.clone());
-    let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    if protocol != Protocol::Gemini {
+        body["model"] = Value::String(target.model.clone());
+    }
+    let stream = if protocol == Protocol::Gemini {
+        ctx.stream
+    } else {
+        body.get("stream").and_then(Value::as_bool).unwrap_or(false)
+    };
     if protocol == Protocol::Chat && stream && provider_injects_usage(config, provider) {
         let has_flag = body
             .get("stream_options")
@@ -418,8 +551,63 @@ async fn attempt_target(
             body["stream_options"] = serde_json::json!({"include_usage": true});
         }
     }
-    let url = format!("{}{}", provider_base(provider, protocol), protocol.suffix());
+    let url = if protocol == Protocol::Gemini {
+        match gemini_target_url(
+            provider_base(provider, protocol),
+            ctx.action.as_deref(),
+            &target.model,
+            ctx.query.as_deref(),
+        ) {
+            Ok(url) => url,
+            Err(message) => {
+                record_failure_io(failure_io, capture_io, &body, None);
+                return Err(AttemptFailure::Stop {
+                    status: StatusCode::BAD_REQUEST,
+                    message,
+                    outcome: "http_status",
+                });
+            }
+        }
+    } else {
+        format!("{}{}", provider_base(provider, protocol), protocol.suffix())
+    };
     let headers = crate::headers::outbound_headers(provider, protocol, inbound, "identity");
+    if scripts.has_request_script(&ctx.external_model) {
+        let request_headers: Vec<(String, String)> = headers
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .to_str()
+                    .ok()
+                    .map(|value| (name.to_string(), value.to_string()))
+            })
+            .collect();
+        let body_text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".into());
+        let request_decision = scripts.should_transfer_request(
+            &ctx.external_model,
+            &ScriptInput {
+                status: 0,
+                error_message: "",
+                body: &body_text,
+                json: Some(&body),
+                headers: &request_headers,
+                provider: &target.provider,
+                model: &target.model,
+                attempt,
+                first_token_ms: -1,
+            },
+        );
+        if request_decision.transfer {
+            record_failure_io(failure_io, capture_io, &body, None);
+            return Err(AttemptFailure::Transfer {
+                status: None,
+                outcome: "request_script",
+                error: request_decision
+                    .error
+                    .or_else(|| Some("request script matched".into())),
+            });
+        }
+    }
     let mut request = state.http.post(&url).headers(headers).json(&body);
     if !stream {
         // A non-streaming request is bounded as a whole.
@@ -437,6 +625,7 @@ async fn attempt_target(
         .await
         {
             Err(_) => {
+                record_failure_io(failure_io, capture_io, &body, None);
                 return Err(AttemptFailure::Transfer {
                     status: None,
                     outcome: "timeout",
@@ -444,7 +633,12 @@ async fn attempt_target(
                 });
             }
             Ok(Err(error)) => {
-                let outcome = if error.is_timeout() { "timeout" } else { "transport" };
+                let outcome = if error.is_timeout() {
+                    "timeout"
+                } else {
+                    "transport"
+                };
+                record_failure_io(failure_io, capture_io, &body, None);
                 return Err(AttemptFailure::Transfer {
                     status: None,
                     outcome,
@@ -457,7 +651,12 @@ async fn attempt_target(
         match send.await {
             Ok(response) => response,
             Err(error) => {
-                let outcome = if error.is_timeout() { "timeout" } else { "transport" };
+                let outcome = if error.is_timeout() {
+                    "timeout"
+                } else {
+                    "transport"
+                };
+                record_failure_io(failure_io, capture_io, &body, None);
                 return Err(AttemptFailure::Transfer {
                     status: None,
                     outcome,
@@ -471,17 +670,29 @@ async fn attempt_target(
         let code = status.as_u16();
         let text = response.text().await.unwrap_or_default();
         let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        let message = sse::extract_error_message(protocol, &parsed)
-            .unwrap_or_else(|| truncate(&text, 1024));
+        let message =
+            sse::extract_error_message(protocol, &parsed).unwrap_or_else(|| truncate(&text, 1024));
         if is_transfer_status(config, code)
-            || script_transfer(state, scripts, ctx, target, code as i32, &message, &text).transfer
+            || script_transfer(
+                state,
+                scripts,
+                ctx,
+                target,
+                attempt,
+                code as i32,
+                &message,
+                &text,
+            )
+            .transfer
         {
+            record_failure_io(failure_io, capture_io, &body, Some(&text));
             return Err(AttemptFailure::Transfer {
                 status: Some(code as i32),
                 outcome: "http_status",
                 error: Some(format!("{code}: {message}")),
             });
         }
+        record_failure_io(failure_io, capture_io, &body, Some(&text));
         return Err(AttemptFailure::Passthrough(UpstreamResponse {
             status,
             headers: HeaderMap::new(),
@@ -494,6 +705,7 @@ async fn attempt_target(
         let bytes = match response.bytes().await {
             Ok(bytes) => bytes,
             Err(error) => {
+                record_failure_io(failure_io, capture_io, &body, None);
                 return Err(AttemptFailure::Transfer {
                     status: Some(status.as_u16() as i32),
                     outcome: "transport",
@@ -505,7 +717,17 @@ async fn attempt_target(
         if json.get("error").is_some_and(|e| !e.is_null())
             && let Some(message) = sse::extract_error_message(protocol, &json)
         {
-            let decision = script_transfer(state, scripts, ctx, target, 200, &message, &bytes_lossy(&bytes));
+            let decision = script_transfer(
+                state,
+                scripts,
+                ctx,
+                target,
+                attempt,
+                200,
+                &message,
+                &bytes_lossy(&bytes),
+            );
+            record_failure_io(failure_io, capture_io, &body, Some(&bytes_lossy(&bytes)));
             return Err(if decision.transfer {
                 AttemptFailure::Transfer {
                     status: Some(200),
@@ -522,20 +744,22 @@ async fn attempt_target(
         }
         // A script may also transfer a 2xx body it dislikes.
         let body_text = bytes_lossy(&bytes);
-        let decision = scripts.should_transfer(
+        let decision = scripts.should_transfer_response(
             &ctx.external_model,
             &ScriptInput {
                 status: 200,
                 error_message: "",
                 body: &body_text,
+                json: None,
                 headers: &[],
                 provider: &target.provider,
                 model: &target.model,
-                attempt: 1,
+                attempt,
                 first_token_ms: -1,
             },
         );
         if decision.transfer {
+            record_failure_io(failure_io, capture_io, &body, Some(&body_text));
             return Err(AttemptFailure::Transfer {
                 status: Some(200),
                 outcome: "script",
@@ -564,6 +788,7 @@ async fn attempt_target(
     loop {
         let chunk = match tokio::time::timeout(first_byte_deadline, upstream.chunk()).await {
             Err(_) => {
+                record_failure_io(failure_io, capture_io, &body, None);
                 return Err(AttemptFailure::Transfer {
                     status: Some(200),
                     outcome: "timeout",
@@ -571,6 +796,7 @@ async fn attempt_target(
                 });
             }
             Ok(Err(error)) => {
+                record_failure_io(failure_io, capture_io, &body, None);
                 return Err(AttemptFailure::Transfer {
                     status: Some(200),
                     outcome: "transport",
@@ -582,7 +808,6 @@ async fn attempt_target(
         };
         let mut committed = false;
         for (event, consumed) in splitter.push_with_offsets(&chunk) {
-            let event = event;
             match sse::classify(protocol, event.event.as_deref(), &event.data) {
                 SseClass::Content => {
                     if first_token_ms.is_none() {
@@ -594,21 +819,24 @@ async fn attempt_target(
                     break;
                 }
                 SseClass::Error(message) => {
-                    let body_text = format!("{}{}", event.event.clone().unwrap_or_default(), event.data);
-                    let decision = scripts.should_transfer(
+                    let body_text =
+                        format!("{}{}", event.event.clone().unwrap_or_default(), event.data);
+                    let decision = scripts.should_transfer_response(
                         &ctx.external_model,
                         &ScriptInput {
                             status: 200,
                             error_message: &message,
                             body: &body_text,
+                            json: None,
                             headers: &[],
                             provider: &target.provider,
                             model: &target.model,
-                            attempt: 1,
+                            attempt,
                             first_token_ms: -1,
                         },
                     );
                     // No script → transfer (default); script false → stop.
+                    record_failure_io(failure_io, capture_io, &body, Some(&body_text));
                     return Err(if !decision.from_script || decision.transfer {
                         AttemptFailure::Transfer {
                             status: Some(200),
@@ -640,28 +868,72 @@ async fn attempt_target(
     })))
 }
 
+fn gemini_target_url(
+    base: &str,
+    action: Option<&str>,
+    model: &str,
+    query: Option<&str>,
+) -> Result<String, String> {
+    let action = action.ok_or_else(|| "missing Gemini native action".to_string())?;
+    let rest = action
+        .strip_prefix("models/")
+        .ok_or_else(|| format!("unsupported Gemini action `{action}`"))?;
+    let suffix = rest
+        .split_once(':')
+        .map(|(_, suffix)| suffix)
+        .unwrap_or(rest);
+    let action = format!("models/{model}:{suffix}");
+    let mut url = format!("{base}/{action}");
+    if let Some(query) = query.filter(|query| !query.is_empty()) {
+        url.push('?');
+        url.push_str(query);
+    }
+    Ok(url)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn script_transfer(
     _state: &AppState,
     scripts: &Scripts,
     ctx: &RequestContext,
     target: &ResolvedTarget,
+    attempt: u32,
     status: i32,
     message: &str,
     body: &str,
 ) -> mix_core::script::ScriptDecision {
-    scripts.should_transfer(
+    scripts.should_transfer_response(
         &ctx.external_model,
         &ScriptInput {
             status: status as u16,
             error_message: message,
             body,
+            json: None,
             headers: &[],
             provider: &target.provider,
             model: &target.model,
-            attempt: 1,
+            attempt,
             first_token_ms: -1,
         },
     )
+}
+
+fn record_failure_io(
+    slot: &mut Option<FailureIo>,
+    enabled: bool,
+    request: &Value,
+    response: Option<&str>,
+) {
+    if !enabled || slot.is_some() {
+        return;
+    }
+    *slot = Some(FailureIo {
+        request_body: truncate(
+            &serde_json::to_string_pretty(request).unwrap_or_else(|_| request.to_string()),
+            256 * 1024,
+        ),
+        response_body: response.map(|text| truncate(text, 256 * 1024)),
+    });
 }
 
 fn bytes_lossy(bytes: &Bytes) -> String {
@@ -819,6 +1091,8 @@ fn log_attempts(writer: &LogWriter, ctx: &RequestContext, attempts: &[AttemptLog
             error_message: attempt.error_message.clone(),
             first_token_ms: attempt.first_token_ms,
             duration_ms: attempt.duration_ms,
+            request_body: attempt.request_body.clone(),
+            response_body: attempt.response_body.clone(),
         });
     }
 }
@@ -851,12 +1125,15 @@ fn write_request(
         output_tokens: usage.and_then(|u| u.output_tokens),
         cache_read_tokens: usage.and_then(|u| u.cache_read_tokens),
         cache_creation_tokens: usage.and_then(|u| u.cache_creation_tokens),
+        reasoning_tokens: usage.and_then(|u| u.reasoning_tokens),
         latency_ms: first_token_ms,
         first_token_ms,
         duration_ms,
         error_message: error.map(str::to_string),
         client: ctx.client.clone(),
         session_id: ctx.session_id.clone(),
+        harness: ctx.harness.map(|kind| kind.key().to_string()),
+        config_name: ctx.config_name.clone(),
     });
 }
 
@@ -865,3 +1142,30 @@ pub type SharedCircuits = Arc<Mutex<Circuits>>;
 
 /// Shared script state.
 pub type SharedScripts = Arc<arc_swap::ArcSwap<Scripts>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifies_all_supported_clients_and_opencode_sessions() {
+        for (agent, client, session) in [
+            ("codex/1.0", "codex", None),
+            ("claude-code/2.0", "claude", None),
+            ("dsh/0.2", "dsh", None),
+            ("opencode/1.2", "opencode", Some("ses_123")),
+            ("openclaw/2026.3", "openclaw", None),
+            ("hermes/0.4", "hermes", None),
+            ("pi-coding-agent/1.0", "pi", None),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("user-agent", agent.parse().unwrap());
+            if let Some(session) = session {
+                headers.insert("x-opencode-session", session.parse().unwrap());
+            }
+            let context = RequestContext::new(Protocol::Chat, "m".into(), true, &headers);
+            assert_eq!(context.client.as_deref(), Some(client));
+            assert_eq!(context.session_id.as_deref(), session);
+        }
+    }
+}

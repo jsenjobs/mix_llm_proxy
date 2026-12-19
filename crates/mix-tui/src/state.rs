@@ -16,7 +16,10 @@ pub enum ServerEvent {
     Listening(std::net::SocketAddr),
     Error(String),
     ConfigReloaded,
-    ProbeDone { provider: String, report: ProbeReport },
+    ProbeDone {
+        provider: String,
+        report: ProbeReport,
+    },
 }
 
 /// Owns the running gateway and the shared state the UI reads.
@@ -89,7 +92,10 @@ impl Gateway {
                     }
                 };
                 runtime.block_on(async move {
-                    let mut state = mix_server::AppState::new(thread_shared.clone(), (*thread_logs).clone_ref());
+                    let mut state = mix_server::AppState::new(
+                        thread_shared.clone(),
+                        (*thread_logs).clone_ref(),
+                    );
                     state.circuits = thread_circuits;
                     state.scripts = thread_scripts.clone();
                     match mix_server::serve_listener(state, listener).await {
@@ -126,14 +132,33 @@ impl Gateway {
 
     /// Save a validated config into the database, swap it in and compile scripts.
     pub fn save(&self, config: &Config) -> Result<(), mix_core::config::ConfigError> {
-        let scripts = Scripts::compile(config)
-            .map_err(mix_core::config::ConfigError::Validation)?;
+        let scripts =
+            Scripts::compile(config).map_err(mix_core::config::ConfigError::Validation)?;
+        let previous = self.config.load_full();
+        let changed_providers: Vec<String> = config
+            .providers
+            .iter()
+            .filter(|(name, next)| {
+                previous.providers.get(*name).is_none_or(|old| {
+                    old.base_url != next.base_url
+                        || old.api_key != next.api_key
+                        || old.base_url_overrides != next.base_url_overrides
+                        || old.auth_header != next.auth_header
+                        || old.inject_stream_usage != next.inject_stream_usage
+                })
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
         let connection = rusqlite::Connection::open(&self.database)?;
         mix_core::config::init_settings(&connection)?;
         config.save_db(&connection)?;
         self.config.store(Arc::new(config.clone()));
-        self.scripts
-            .store(Arc::new(scripts));
+        self.scripts.store(Arc::new(scripts));
+        // Saving a provider endpoint immediately discovers and persists its
+        // model list; model-list-only changes do not trigger another probe.
+        for provider in changed_providers {
+            self.probe_in_background(provider);
+        }
         Ok(())
     }
 
@@ -141,12 +166,7 @@ impl Gateway {
     /// `ProbeDone` event on the gateway's event stream.
     pub fn probe_in_background(&self, provider: String) {
         let config = (*self.config.load_full()).clone();
-        spawn_probe(
-            provider,
-            config,
-            self.home.clone(),
-            self.events_tx.clone(),
-        );
+        spawn_probe(provider, config, self.home.clone(), self.events_tx.clone());
     }
 
     /// Read the probe cache out of the database.
@@ -199,15 +219,20 @@ pub fn spawn_usage_probe(
             let Some(entry) = config.providers.get(&provider) else {
                 return;
             };
-            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
                 Ok(runtime) => runtime,
                 Err(_) => return,
             };
             runtime.block_on(async {
                 let client = reqwest::Client::new();
                 let usage = mix_core::probe::probe_usage(entry, &client).await;
-                let mut report = ProbeReport::default();
-                report.usage = usage;
+                let report = ProbeReport {
+                    usage,
+                    ..ProbeReport::default()
+                };
                 let _ = tx.send(ServerEvent::ProbeDone { provider, report });
             });
         })
@@ -227,7 +252,10 @@ pub fn spawn_probe(
             let Some(entry) = config.providers.get(&provider) else {
                 return;
             };
-            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
                 Ok(runtime) => runtime,
                 Err(_) => return,
             };

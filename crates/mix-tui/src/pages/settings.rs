@@ -1,11 +1,11 @@
 //! Settings: a selectable list of editable values — listener, timeouts,
-//! circuit breaker, key preset, retention. Every row edits in place and
-//! saves with the save key, like the provider page.
+//! circuit breaker, key preset, retention. The right panel explains the
+//! selected row; Enter opens it in the shared modal editor.
 
-use nsh_core::element::input;
 use nsh_core::prelude::*;
 
-use crate::app::{BadgeTone, badge, state};
+use crate::app::{Page, Pane, state};
+use crate::components::{self, RowSelection, Tone, badge, key_value, list_row};
 
 /// The editable settings, in display order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +38,23 @@ pub const ROWS: [SettingRow; 10] = [
 pub const ROW_COUNT: usize = ROWS.len();
 
 impl SettingRow {
-    fn label(self) -> &'static str {
+    /// The section this setting belongs to.
+    pub fn group(self) -> &'static str {
+        match self {
+            SettingRow::Listen
+            | SettingRow::FirstByteTimeout
+            | SettingRow::IdleTimeout
+            | SettingRow::NonStreamTimeout => "服务",
+            SettingRow::MaxAttempts
+            | SettingRow::FailureThreshold
+            | SettingRow::ErrorRate
+            | SettingRow::Cooldown => "故障转移",
+            SettingRow::KeyPreset => "界面",
+            SettingRow::LogRetention => "日志",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
         match self {
             SettingRow::Listen => "监听地址",
             SettingRow::FirstByteTimeout => "流式首字节超时",
@@ -53,7 +69,7 @@ impl SettingRow {
         }
     }
 
-    fn help(self) -> &'static str {
+    pub fn help(self) -> &'static str {
         match self {
             SettingRow::Listen => "HTTP 服务的地址，例如 127.0.0.1:15722；改端口后保存，重启生效",
             SettingRow::FirstByteTimeout => "上游迟迟不返回第一个数据块时放弃（毫秒）",
@@ -63,13 +79,13 @@ impl SettingRow {
             SettingRow::FailureThreshold => "连续失败多少次后暂时熔断该供应商",
             SettingRow::ErrorRate => "统计窗口内错误率超过它时熔断（0–1）",
             SettingRow::Cooldown => "熔断后多久再试一次（秒）",
-            SettingRow::KeyPreset => "traditional 或 vim",
+            SettingRow::KeyPreset => "traditional 用方向键，vim 用 hjkl",
             SettingRow::LogRetention => "超过天数的请求日志会在启动时清理（0：永不清理）",
         }
     }
 
     /// The current value as an editable string.
-    fn value(self, config: &mix_core::config::Config) -> String {
+    pub fn value(self, config: &mix_core::config::Config) -> String {
         match self {
             SettingRow::Listen => config.server.listen.clone(),
             SettingRow::FirstByteTimeout => config.server.stream_first_byte_timeout_ms.to_string(),
@@ -88,7 +104,7 @@ impl SettingRow {
     }
 
     /// Parse `text` into the config, or the message to show on failure.
-    fn apply(self, config: &mut mix_core::config::Config, text: &str) -> Result<(), String> {
+    pub fn apply(self, config: &mut mix_core::config::Config, text: &str) -> Result<(), String> {
         let text = text.trim();
         let number = |minimum: u64| -> Result<u64, String> {
             let value: u64 = text
@@ -141,172 +157,145 @@ impl SettingRow {
     }
 }
 
-/// Open the selected row for editing.
-pub fn edit_selected(ui: &std::rc::Rc<crate::app::Ui>) {
-    if ui.setting_editor.with(|editor| editor.is_some()) {
-        commit_editor(ui);
-        return;
-    }
-    let index = ui
-        .selected_index(crate::app::Page::Settings)
-        .min(ROW_COUNT - 1);
-    let row = ROWS[index];
-    let value = row.value(&ui.draft.with(|draft| draft.config.clone()));
-    ui.setting_editor.set(Some((index, signal(value))));
-    ui.status
-        .set(format!("编辑 {}：Enter 保存到草稿，Esc 取消", row.label()));
-}
-
-/// Write the settings editor back into the draft.
-pub fn commit_editor(ui: &std::rc::Rc<crate::app::Ui>) {
-    let Some((index, value)) = ui.setting_editor.get() else {
-        return;
-    };
-    let text = value.get();
-    let row = ROWS[index.min(ROW_COUNT - 1)];
-    let mut config = ui.draft.with(|draft| draft.config.clone());
-    match row.apply(&mut config, &text) {
-        Ok(()) => {
-            ui.draft.update(|draft| {
-                draft.config = config;
-                draft.dirty = true;
-            });
-            ui.setting_editor.set(None);
-            ui.status
-                .set(format!("{} 已修改，按保存键写入配置", row.label()));
-        }
-        Err(error) => ui.status.set(format!("{}：{error}", row.label())),
-    }
-}
-
 pub fn settings_page() -> impl IntoElement {
     let ui = state();
-    let draft = ui.draft;
     let selected = ui.selected;
-    let setting_editor = ui.setting_editor;
+    let draft = ui.draft;
     let page = ui.page;
-    let selection = selected;
+    let rows_rows = ui.list_rows;
+    let list_focused = ui.list_focused();
     view()
-        .flex_col()
-        .gap_3()
+        .flex_1()
+        .flex_row()
+        .gap_2()
+        .min_h(px(0.0))
         .child(
             view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    text("设置")
-                        .text_size(px(15.0))
-                        .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
-                        .text_color(nsh_base::theme().foreground),
-                )
-                .child(
-                    text(move || {
-                        if draft.with(|d| d.dirty) {
-                            "有未保存的修改"
-                        } else {
-                            "全部已保存"
-                        }
-                        .to_string()
-                    })
-                    .text_size(px(12.0))
-                    .text_color(nsh_base::theme().muted_foreground),
-                )
-                .child(view().flex_1())
-                .child(
-                    text("↑↓ 选择 · Enter 编辑 · s 保存")
-                        .text_size(px(12.0))
-                        .text_color(nsh_base::theme().muted_foreground),
-                ),
-        )
-        .child(dynamic(move || {
-            let config = draft.with(|d| d.config.clone());
-            let index = selected.get().get(&page.get()).copied().unwrap_or(0);
-            let editing = setting_editor.get();
-            let mut list = view().flex_col().gap_1();
-            for (i, row) in ROWS.iter().enumerate() {
-                let is_selected = i == index;
-                let mut card = view()
-                    .flex_col()
-                    .gap_1()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.0))
-                    .bg(move || {
-                        if is_selected {
-                            nsh_base::theme().accent
-                        } else {
-                            nsh_base::theme().card
-                        }
-                    })
-                    .border_1()
-                    .border_color(move || {
-                        if is_selected {
-                            nsh_base::theme().ring
-                        } else {
-                            nsh_base::theme().border
-                        }
-                    })
-                    .on_press(move || {
-                        selection.update(|map| {
-                            map.insert(crate::app::Page::Settings, i);
-                        });
-                    })
-                    .child(
+                .w(px(330.0))
+                .flex_col()
+                .min_h(px(0.0))
+                .child(components::panel(
+                    "设置",
+                    list_focused,
+                    dynamic(move || {
+                        let count = ROWS.len();
+                        let dirty = draft.with(|draft| draft.dirty);
                         view()
                             .flex_row()
                             .items_center()
-                            .gap_2()
-                            .child(
-                                text(row.label())
-                                    .text_size(px(14.0))
-                                    .text_color(nsh_base::theme().foreground),
-                            )
-                            .child(view().flex_1())
-                            .child(match editing {
-                                Some((editing_index, _)) if editing_index == i => {
-                                    badge("编辑中".to_string(), BadgeTone::Good).into_element()
+                            .gap_1()
+                            .child(badge(format!("{count} 项"), Tone::Muted))
+                            .child(dynamic(move || {
+                                if dirty {
+                                    badge("未保存".into(), Tone::Warn).into_element()
+                                } else {
+                                    view().into_element()
                                 }
-                                _ => text(row.value(&config))
-                                    .text_size(px(14.0))
-                                    .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
-                                    .text_color(nsh_base::theme().primary)
-                                    .into_element(),
-                            }),
-                    )
-                    .child(
-                        text(row.help())
-                            .text_size(px(12.0))
-                            .text_color(nsh_base::theme().muted_foreground),
-                    );
-                if let Some((editing_index, value)) = editing
-                    && editing_index == i
-                {
-                    card = card.child(
-                        input()
-                            .py_1()
-                            .px_2()
-                            .rounded(px(6.0))
-                            .bg(nsh_base::theme().background)
-                            .auto_focus(true)
-                            .value(move || value.get())
-                            .on_change(move |text: &str| value.set(text.to_owned())),
-                    );
-                }
-                list = list.child(card);
-            }
-            list.into_element()
-        }))
-        .child(
-            text(move || {
-                let config = draft.with(|d| d.config.clone());
-                format!(
-                    "对外协议：messages · responses · chat    ·    供应商 {}    ·    暴露模型 {}",
-                    config.providers.len(),
-                    mix_core::route::exposed_models(&config).len()
-                )
-            })
-            .text_size(px(12.0))
-            .text_color(nsh_base::theme().muted_foreground),
+                            }))
+                            .into_element()
+                    }),
+                    components::list_body(rows_rows, dynamic(move || rows_view(ui.clone()))),
+                )),
         )
+        .child(
+            view()
+                .flex_1()
+                .flex_col()
+                .min_h(px(0.0))
+                .child(settings_detail(page, selected, draft)),
+        )
+}
+
+#[allow(clippy::needless_range_loop)]
+fn rows_view(ui: std::rc::Rc<crate::app::Ui>) -> impl IntoElement {
+    let draft = ui.draft;
+    let selected = ui.selected;
+    let rows_rows = ui.list_rows;
+    let config = draft.with(|draft| draft.config.clone());
+    let selected = selected.get().get(&Page::Settings).copied().unwrap_or(0);
+    let pane = ui.pane;
+    let rows = rows_rows.get().max(1);
+    let (start, end) = components::window(ROWS.len(), selected, rows);
+    let mut list = view().flex_col();
+    for index in start..end {
+        let row = ROWS[index];
+        let is_selected = index == selected;
+        let value = row.value(&config);
+        let row_selection = if is_selected {
+            ui.list_selection()
+        } else {
+            RowSelection::None
+        };
+        let selection = ui.selected;
+        list = list.child(
+            list_row(
+                row_selection,
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        text(row.label().to_string())
+                            .text_size(px(12.0))
+                            .text_color(nsh_base::theme().foreground),
+                    )
+                    .child(view().flex_1())
+                    .child(
+                        text(value)
+                            .text_size(px(12.0))
+                            .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
+                            .text_color(nsh_base::theme().primary),
+                    ),
+            )
+            .on_mouse_up(move |event: &MouseEvent| {
+                if event.button == Some(MouseButton::Left) {
+                    pane.set(Pane::List);
+                    selection.update(|map| {
+                        map.insert(Page::Settings, index);
+                    });
+                }
+            })
+            .focusable(false),
+        );
+    }
+    list
+}
+
+fn settings_detail(
+    page: Signal<Page>,
+    selected: Signal<std::collections::BTreeMap<Page, usize>>,
+    draft: Signal<crate::app::ConfigDraft>,
+) -> impl IntoElement {
+    dynamic(move || {
+        let _ = page.get();
+        let config = draft.with(|draft| draft.config.clone());
+        let index = selected.get().get(&Page::Settings).copied().unwrap_or(0);
+        let row = ROWS[index.min(ROW_COUNT - 1)];
+        components::panel(
+            format!("{} · {}", row.group(), "说明"),
+            false,
+            badge(row.label().to_string(), Tone::Accent),
+            view()
+                .flex_col()
+                .gap_2()
+                .child(key_value("当前值", text(row.value(&config)).text_size(px(13.0)).text_color(nsh_base::theme().primary)))
+                .child(
+                    text(row.help().to_string())
+                        .text_size(px(12.0))
+                        .text_color(nsh_base::theme().muted_foreground),
+                )
+                .child(view().flex_1())
+                .child(
+                    text(format!(
+                        "对外协议：messages · responses · chat    供应商 {}    暴露模型 {}    今日日志由 SQLite 保存",
+                        config.providers.len(),
+                        mix_core::route::exposed_models(&config).len()
+                    ))
+                    .text_size(px(11.0))
+                    .text_color(nsh_base::theme().muted_foreground),
+                ),
+        )
+    })
 }

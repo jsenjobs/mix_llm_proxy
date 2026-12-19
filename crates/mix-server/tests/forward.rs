@@ -7,7 +7,8 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use common::{Reply, start};
 use mix_core::config::{
-    AgentConfig, Config, FailoverConfig, MappedModel, Provider, Target,
+    AgentConfig, Config, FailoverConfig, HarnessConfigs, HarnessStatus, MappedModel, Provider,
+    Target,
 };
 use mix_core::logstore::{LogFilter, LogStore};
 use mix_server::{AppState, ServerHandle};
@@ -16,12 +17,14 @@ use serde_json::{Value, json};
 /// One provider glued to one fake upstream, with `m` mapped for every
 /// protocol and enabled for codex.
 fn config_for(upstreams: &[(&str, &str)], extra: impl FnOnce(&mut Config)) -> Config {
-    let mut config = Config::default();
-    config.failover = FailoverConfig {
-        status: vec![408, 429, 500, 502, 503, 504],
-        circuit_failure_threshold: 4,
-        circuit_cooldown_secs: 60,
-        ..FailoverConfig::default()
+    let mut config = Config {
+        failover: FailoverConfig {
+            status: vec![408, 429, 500, 502, 503, 504],
+            circuit_failure_threshold: 4,
+            circuit_cooldown_secs: 60,
+            ..FailoverConfig::default()
+        },
+        ..Config::default()
     };
     let mut model = MappedModel::default();
     for (name, url) in upstreams {
@@ -36,17 +39,37 @@ fn config_for(upstreams: &[(&str, &str)], extra: impl FnOnce(&mut Config)) -> Co
         let target = Target {
             provider: (*name).to_string(),
             model: format!("{name}-remote"),
+            ..Target::default()
         };
-        model.messages.push(target.clone());
-        model.responses.push(target.clone());
-        model.chat.push(target);
+        model.targets.push(target);
     }
     config.mapped_models.insert("m".into(), model);
-    config.agents.codex = AgentConfig {
-        enabled: true,
-        mapped_models: vec!["m".into()],
-        ..AgentConfig::default()
-    };
+    config.agents.set(
+        "codex",
+        HarnessConfigs {
+            configs: vec![AgentConfig {
+                name: "default".into(),
+                status: HarnessStatus::Takeover,
+                mapped_models: vec!["m".into()],
+                ..AgentConfig::default()
+            }],
+        },
+    );
+    for harness in [
+        "claude", "opencode", "gemini", "openclaw", "pi", "hermes", "dsh",
+    ] {
+        config.agents.set(
+            harness,
+            HarnessConfigs {
+                configs: vec![AgentConfig {
+                    name: "default".into(),
+                    status: HarnessStatus::Http,
+                    mapped_models: vec!["m".into()],
+                    ..AgentConfig::default()
+                }],
+            },
+        );
+    }
     extra(&mut config);
     config
 }
@@ -65,8 +88,7 @@ async fn harness(config: Config) -> Harness {
         Ok(scripts) => scripts,
         Err(errors) => panic!("script compile failed: {errors:?}"),
     };
-    let shared: mix_core::config::SharedConfig =
-        Arc::new(arc_swap::ArcSwap::from_pointee(config));
+    let shared: mix_core::config::SharedConfig = Arc::new(arc_swap::ArcSwap::from_pointee(config));
     let state = AppState::new(shared, LogStore::open(&dir.path().join("logs.db")).unwrap());
     state.scripts.store(Arc::new(scripts));
     let handle = mix_server::start(state, "127.0.0.1:0").await.unwrap();
@@ -80,6 +102,14 @@ async fn harness(config: Config) -> Harness {
 }
 
 impl Harness {
+    async fn get(&self, path: &str) -> (StatusCode, String) {
+        let response = reqwest::get(format!("{}{}", self.base, path))
+            .await
+            .unwrap();
+        let status = response.status();
+        (status, response.text().await.unwrap())
+    }
+
     async fn post(&self, path: &str, body: Value) -> (StatusCode, String, axum::http::HeaderMap) {
         let client = reqwest::Client::new();
         let response = client
@@ -110,6 +140,157 @@ impl Harness {
     }
 }
 
+#[tokio::test]
+async fn named_harness_profile_paths_expose_and_route_models() {
+    let upstream = start(vec![Reply::Json {
+        status: 200,
+        body: json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]}),
+    }])
+    .await;
+    let config = config_for(&[("p1", &upstream.url)], |cfg| {
+        let codex = cfg.agents.get_or_insert_mut("codex");
+        codex.configs.push(AgentConfig {
+            name: "work".into(),
+            status: HarnessStatus::Http,
+            mapped_models: vec!["m".into()],
+            ..AgentConfig::default()
+        });
+        codex.configs.push(AgentConfig {
+            name: "disabled".into(),
+            status: HarnessStatus::Off,
+            mapped_models: vec!["m".into()],
+            ..AgentConfig::default()
+        });
+    });
+    let harness = harness(config).await;
+
+    let (status, body) = harness.get("/codex/default/v1/models").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("\"id\":\"m\""), "{body}");
+    let (status, _) = harness.get("/codex/work/v1/models").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = harness.get("/codex/disabled/v1/models").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = harness
+        .post(
+            "/codex/default/v1/responses",
+            json!({"model": "m", "input": "hi"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = harness.get("/codex/missing/v1/models").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = harness.get("/v1/models").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    for path in [
+        "/openclaw/default/v1/models",
+        "/pi/default/v1/models",
+        "/hermes/default/v1/models",
+    ] {
+        let (status, body) = harness.get(path).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert!(body.contains("\"id\":\"m\""), "{path}: {body}");
+    }
+
+    for path in [
+        "/openclaw/default/v1/chat/completions",
+        "/pi/default/v1/chat/completions",
+        "/hermes/default/v1/chat/completions",
+    ] {
+        let (status, _, _) = harness
+            .post(path, json!({"model": "m", "messages": []}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn gemini_native_models_and_generate_content_are_proxied() {
+    let upstream = start(vec![Reply::Json {
+        status: 200,
+        body: json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": "pong"}]},
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 9,
+                "candidatesTokenCount": 2,
+                "cachedContentTokenCount": 4,
+                "thoughtsTokenCount": 1
+            }
+        }),
+    }])
+    .await;
+    let harness = harness(config_for(&[("p1", &upstream.url)], |_| {})).await;
+
+    let (status, body) = harness.get("/gemini/default/v1beta/models").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("models/m"), "{body}");
+
+    let (status, body, _) = harness
+        .post(
+            "/gemini/default/v1beta/models/m:generateContent",
+            json!({"contents": [{"parts": [{"text": "ping"}]}]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("pong"), "{body}");
+    let recorded = upstream.recordings.lock().unwrap()[0].clone();
+    assert_eq!(recorded.path, "/models/p1-remote:generateContent");
+    assert!(recorded.body.get("model").is_none());
+
+    let rows = harness.rows();
+    assert_eq!(rows[0].protocol, "gemini");
+    assert_eq!(rows[0].input_tokens, Some(9));
+    assert_eq!(rows[0].output_tokens, Some(2));
+    assert_eq!(rows[0].cache_read_tokens, Some(4));
+    assert_eq!(rows[0].reasoning_tokens, Some(1));
+    assert_eq!(rows[0].harness.as_deref(), Some("gemini"));
+}
+
+#[tokio::test]
+async fn gemini_native_streaming_commits_and_records_usage() {
+    let upstream = start(vec![Reply::Sse {
+        chunks: vec![
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"pong\"}]}}]}\n\n".into(),
+            "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":6,\"candidatesTokenCount\":2}}\n\n".into(),
+        ],
+    }])
+    .await;
+    let harness = harness(config_for(&[("p1", &upstream.url)], |_| {})).await;
+    let (status, body, headers) = harness
+        .post(
+            "/gemini/default/v1beta/models/m:streamGenerateContent?alt=sse",
+            json!({"contents": [{"parts": [{"text": "ping"}]}]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers["content-type"]
+            .to_str()
+            .unwrap()
+            .contains("text/event-stream")
+    );
+    assert!(body.contains("pong"));
+    for _ in 0..50 {
+        let rows = harness.rows();
+        if let Some(row) = rows.first()
+            && row.attempts > 0
+        {
+            assert_eq!(row.protocol, "gemini");
+            assert_eq!(row.input_tokens, Some(6));
+            assert_eq!(row.output_tokens, Some(2));
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("gemini stream log never appeared");
+}
+
 impl Drop for Harness {
     fn drop(&mut self) {
         let _ = &self.handle;
@@ -126,7 +307,7 @@ async fn messages_non_stream_rewrites_model_and_forwards_headers() {
     let harness = harness(config_for(&[("p1", &upstream.url)], |_| {})).await;
     let (status, body, _) = harness
         .post(
-            "/v1/messages",
+            "/claude/default/v1/messages",
             json!({"model": "m", "max_tokens": 8, "messages": []}),
         )
         .await;
@@ -137,7 +318,10 @@ async fn messages_non_stream_rewrites_model_and_forwards_headers() {
     assert_eq!(recorded.body["model"], "p1-remote");
     assert_eq!(recorded.header("anthropic-beta"), Some("context-1m"));
     assert_eq!(recorded.header("x-opencode-session"), Some("sess-1"));
-    assert_eq!(recorded.header("host"), Some(upstream.url.trim_start_matches("http://")));
+    assert_eq!(
+        recorded.header("host"),
+        Some(upstream.url.trim_start_matches("http://"))
+    );
     assert_eq!(recorded.header("x-api-key"), Some("sk-p1"));
     let rows = harness.rows();
     assert_eq!(rows.len(), 1);
@@ -148,17 +332,29 @@ async fn messages_non_stream_rewrites_model_and_forwards_headers() {
 #[tokio::test]
 async fn responses_and_chat_endpoints_forward() {
     let upstream = start(vec![
-        Reply::Json { status: 200, body: json!({"id": "r1"}) },
-        Reply::Json { status: 200, body: json!({"id": "c1"}) },
+        Reply::Json {
+            status: 200,
+            body: json!({"id": "r1"}),
+        },
+        Reply::Json {
+            status: 200,
+            body: json!({"id": "c1"}),
+        },
     ])
     .await;
     let harness = harness(config_for(&[("p1", &upstream.url)], |_| {})).await;
     let (status, _, _) = harness
-        .post("/v1/responses", json!({"model": "m", "input": "hi"}))
+        .post(
+            "/codex/default/v1/responses",
+            json!({"model": "m", "input": "hi"}),
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
     let (status, _, _) = harness
-        .post("/v1/chat/completions", json!({"model": "m", "messages": []}))
+        .post(
+            "/opencode/default/v1/chat/completions",
+            json!({"model": "m", "messages": []}),
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
     let paths: Vec<String> = upstream
@@ -177,14 +373,20 @@ async fn unknown_model_returns_protocol_shaped_400() {
     let upstream = start(vec![]).await;
     // No chain change needed: "nope" is simply not in the exposed set.
     let (status, body, _) = harness
-        .post("/v1/messages", json!({"model": "nope", "messages": []}))
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "nope", "messages": []}),
+        )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let parsed: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(parsed["type"], "error");
     assert_eq!(parsed["error"]["code"], "invalid_model");
     let (_, chat_body, _) = harness
-        .post("/v1/chat/completions", json!({"model": "nope", "messages": []}))
+        .post(
+            "/opencode/default/v1/chat/completions",
+            json!({"model": "nope", "messages": []}),
+        )
         .await;
     let parsed: Value = serde_json::from_str(&chat_body).unwrap();
     assert_eq!(parsed["error"]["code"], "invalid_model");
@@ -193,11 +395,22 @@ async fn unknown_model_returns_protocol_shaped_400() {
 
 #[tokio::test]
 async fn fails_over_on_500_to_second_target() {
-    let p1 = start(vec![Reply::Json { status: 500, body: json!({"error": {"message": "boom"}}) }]).await;
-    let p2 = start(vec![Reply::Json { status: 200, body: json!({"ok": true}) }]).await;
+    let p1 = start(vec![Reply::Json {
+        status: 500,
+        body: json!({"error": {"message": "boom"}}),
+    }])
+    .await;
+    let p2 = start(vec![Reply::Json {
+        status: 200,
+        body: json!({"ok": true}),
+    }])
+    .await;
     let harness = harness(config_for(&[("p1", &p1.url), ("p2", &p2.url)], |_| {})).await;
     let (status, body, _) = harness
-        .post("/v1/messages", json!({"model": "m", "messages": []}))
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "m", "messages": []}),
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("\"ok\":true"));
@@ -213,11 +426,18 @@ async fn fails_over_on_500_to_second_target() {
 
 #[tokio::test]
 async fn does_not_fail_over_on_400() {
-    let p1 = start(vec![Reply::Json { status: 400, body: json!({"error": {"message": "bad request"}}) }]).await;
+    let p1 = start(vec![Reply::Json {
+        status: 400,
+        body: json!({"error": {"message": "bad request"}}),
+    }])
+    .await;
     let p2 = start(vec![]).await;
     let harness = harness(config_for(&[("p1", &p1.url), ("p2", &p2.url)], |_| {})).await;
     let (status, _, _) = harness
-        .post("/v1/messages", json!({"model": "m", "messages": []}))
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "m", "messages": []}),
+        )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(*p1.hits.lock().unwrap(), 1);
@@ -226,11 +446,22 @@ async fn does_not_fail_over_on_400() {
 
 #[tokio::test]
 async fn fails_over_on_401_when_configured() {
-    let p1 = start(vec![Reply::Json { status: 401, body: json!({"error": {"message": "nope"}}) }]).await;
-    let p2 = start(vec![Reply::Json { status: 200, body: json!({"ok": true}) }]).await;
+    let p1 = start(vec![Reply::Json {
+        status: 401,
+        body: json!({"error": {"message": "nope"}}),
+    }])
+    .await;
+    let p2 = start(vec![Reply::Json {
+        status: 200,
+        body: json!({"ok": true}),
+    }])
+    .await;
     let harness = harness(config_for(&[("p1", &p1.url), ("p2", &p2.url)], |_| {})).await;
     let (status, _, _) = harness
-        .post("/v1/messages", json!({"model": "m", "messages": []}))
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "m", "messages": []}),
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(*p2.hits.lock().unwrap(), 1);
@@ -249,10 +480,20 @@ async fn stream_passes_events_and_extracts_usage() {
     .await;
     let harness = harness(config_for(&[("p1", &p1.url)], |_| {})).await;
     let (status, body, resp_headers) = harness
-        .post("/v1/messages", json!({"model": "m", "stream": true, "messages": []}))
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "m", "stream": true, "messages": []}),
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(resp_headers.get("content-type").unwrap().to_str().unwrap().contains("text/event-stream"));
+    assert!(
+        resp_headers
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("text/event-stream")
+    );
     assert!(body.contains("hello"));
     assert!(body.contains("message_stop"));
     // The pump writes the request row after the stream ends; give it a moment.
@@ -261,6 +502,10 @@ async fn stream_passes_events_and_extracts_usage() {
         if let Some(row) = rows.first()
             && row.attempts > 0
         {
+            assert_eq!(row.harness.as_deref(), Some("claude"));
+            assert_eq!(row.config_name.as_deref(), Some("default"));
+            assert_eq!(row.input_tokens, Some(7));
+            assert_eq!(row.output_tokens, Some(5));
             let attempts = harness.logs.attempts(&row.request_id).unwrap();
             assert_eq!(attempts.len(), 1);
             return;
@@ -272,10 +517,17 @@ async fn stream_passes_events_and_extracts_usage() {
 
 #[tokio::test]
 async fn non_json_200_body_is_passed_through() {
-    let p1 = start(vec![Reply::Raw { status: 200, body: "<html>oops</html>" }]).await;
+    let p1 = start(vec![Reply::Raw {
+        status: 200,
+        body: "<html>oops</html>",
+    }])
+    .await;
     let harness = harness(config_for(&[("p1", &p1.url)], |_| {})).await;
     let (status, body, _) = harness
-        .post("/v1/messages", json!({"model": "m", "messages": []}))
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "m", "messages": []}),
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, "<html>oops</html>");
@@ -287,13 +539,15 @@ async fn non_json_200_body_is_passed_through() {
 #[tokio::test]
 async fn chat_stream_injects_include_usage() {
     let p1 = start(vec![Reply::Sse {
-        chunks: vec!["data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n".into()],
+        chunks: vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n".into(),
+        ],
     }])
     .await;
     let harness = harness(config_for(&[("p1", &p1.url)], |_| {})).await;
     let (status, _, _) = harness
         .post(
-            "/v1/chat/completions",
+            "/opencode/default/v1/chat/completions",
             json!({"model": "m", "stream": true, "messages": []}),
         )
         .await;
@@ -314,7 +568,7 @@ async fn client_disconnect_cancels_upstream() {
     let harness = harness(config_for(&[("p1", &p1.url)], |_| {})).await;
     let client = reqwest::Client::new();
     let response = client
-        .post(format!("{}/v1/messages", harness.base))
+        .post(format!("{}/claude/default/v1/messages", harness.base))
         .json(&json!({"model": "m", "stream": true, "messages": []}))
         .send()
         .await
@@ -324,7 +578,10 @@ async fn client_disconnect_cancels_upstream() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     // The server must still be serving.
     let (status, _, _) = harness
-        .post("/v1/messages", json!({"model": "nope", "messages": []}))
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "nope", "messages": []}),
+        )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
@@ -332,7 +589,10 @@ async fn client_disconnect_cancels_upstream() {
 #[tokio::test]
 async fn stream_failure_before_first_content_fails_over() {
     let p1 = start(vec![Reply::Sse {
-        chunks: vec!["event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n\n".into()],
+        chunks: vec![
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n\n"
+                .into(),
+        ],
     }])
     .await;
     let p2 = start(vec![Reply::Sse {
@@ -344,7 +604,10 @@ async fn stream_failure_before_first_content_fails_over() {
     .await;
     let harness = harness(config_for(&[("p1", &p1.url), ("p2", &p2.url)], |_| {})).await;
     let (status, body, _) = harness
-        .post("/v1/messages", json!({"model": "m", "stream": true, "messages": []}))
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "m", "stream": true, "messages": []}),
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("second"));
@@ -354,31 +617,47 @@ async fn stream_failure_before_first_content_fails_over() {
 
 #[tokio::test]
 async fn all_targets_open_returns_503_without_upstream_call() {
-    let failing = || Reply::Json { status: 500, body: json!({"error": {"message": "boom"}}) };
+    let failing = || Reply::Json {
+        status: 500,
+        body: json!({"error": {"message": "boom"}}),
+    };
     let p1 = start(vec![failing(), failing(), failing(), failing(), failing()]).await;
     let p2 = start(vec![failing(), failing(), failing(), failing(), failing()]).await;
     let harness = harness(config_for(&[("p1", &p1.url), ("p2", &p2.url)], |_| {})).await;
     // Four requests fill both consecutive-failure thresholds (4 each).
     for _ in 0..4 {
         let (status, _, _) = harness
-            .post("/v1/messages", json!({"model": "m", "messages": []}))
+            .post(
+                "/claude/default/v1/messages",
+                json!({"model": "m", "messages": []}),
+            )
             .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
     let p1_hits = *p1.hits.lock().unwrap();
     let p2_hits = *p2.hits.lock().unwrap();
     let (status, body, _) = harness
-        .post("/v1/messages", json!({"model": "m", "messages": []}))
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "m", "messages": []}),
+        )
         .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(*p1.hits.lock().unwrap(), p1_hits, "no upstream call while open");
+    assert_eq!(
+        *p1.hits.lock().unwrap(),
+        p1_hits,
+        "no upstream call while open"
+    );
     assert_eq!(*p2.hits.lock().unwrap(), p2_hits);
     assert!(body.contains("cooling down"));
 }
 
 #[tokio::test]
 async fn first_byte_timeout_fails_over() {
-    let slow = start(vec![Reply::Sleep { delay: std::time::Duration::from_millis(800) }]).await;
+    let slow = start(vec![Reply::Sleep {
+        delay: std::time::Duration::from_millis(800),
+    }])
+    .await;
     let fast = start(vec![Reply::Sse {
         chunks: vec![
             "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n".into(),
@@ -391,7 +670,10 @@ async fn first_byte_timeout_fails_over() {
     .await;
     let started = std::time::Instant::now();
     let (status, body, _) = harness
-        .post("/v1/messages", json!({"model": "m", "stream": true, "messages": []}))
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "m", "stream": true, "messages": []}),
+        )
         .await;
     assert!(started.elapsed() < std::time::Duration::from_millis(700));
     assert!(status == StatusCode::OK, "got {status} {body}");
@@ -401,11 +683,22 @@ async fn first_byte_timeout_fails_over() {
 
 #[tokio::test]
 async fn non_json_error_body_is_wrapped_and_truncated() {
-    let p1 = start(vec![Reply::Raw { status: 500, body: "<html>bad gateway</html>" }]).await;
-    let p2 = start(vec![Reply::Raw { status: 500, body: "<html>still bad</html>" }]).await;
+    let p1 = start(vec![Reply::Raw {
+        status: 500,
+        body: "<html>bad gateway</html>",
+    }])
+    .await;
+    let p2 = start(vec![Reply::Raw {
+        status: 500,
+        body: "<html>still bad</html>",
+    }])
+    .await;
     let harness = harness(config_for(&[("p1", &p1.url), ("p2", &p2.url)], |_| {})).await;
     let (status, body, _) = harness
-        .post("/v1/messages", json!({"model": "m", "messages": []}))
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "m", "messages": []}),
+        )
         .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let parsed: Value = serde_json::from_str(&body).unwrap();
@@ -423,16 +716,162 @@ async fn script_triggered_failover_on_body_text() {
         body: json!({"error": {"message": "rate limited"}}),
     }])
     .await;
-    let p2 = start(vec![Reply::Json { status: 200, body: json!({"ok": true}) }]).await;
+    let p2 = start(vec![Reply::Json {
+        status: 200,
+        body: json!({"ok": true}),
+    }])
+    .await;
     let harness = harness(config_for(&[("p1", &p1.url), ("p2", &p2.url)], |cfg| {
-        cfg.mapped_models.get_mut("m").unwrap().failover_script =
+        cfg.mapped_models.get_mut("m").unwrap().response_script =
             Some("error_message.contains(\"rate limited\")".into());
     }))
     .await;
     let (status, body, _) = harness
-        .post("/v1/messages", json!({"model": "m", "messages": []}))
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "m", "messages": []}),
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("\"ok\":true"));
     assert_eq!(*p2.hits.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn request_script_skips_a_target_before_sending() {
+    let p1 = start(vec![Reply::Json {
+        status: 200,
+        body: json!({"unexpected": true}),
+    }])
+    .await;
+    let p2 = start(vec![Reply::Json {
+        status: 200,
+        body: json!({"ok": true}),
+    }])
+    .await;
+    let harness = harness(config_for(&[("p1", &p1.url), ("p2", &p2.url)], |cfg| {
+        cfg.mapped_models.get_mut("m").unwrap().request_script =
+            Some(r#"status == 0 && provider == "p1""#.into());
+    }))
+    .await;
+    let (status, _, _) = harness
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "m", "messages": []}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(*p1.hits.lock().unwrap(), 0);
+    assert_eq!(*p2.hits.lock().unwrap(), 1);
+    let row = harness.rows().into_iter().next().unwrap();
+    let attempts = harness.logs.attempts(&row.request_id).unwrap();
+    assert_eq!(attempts[0].outcome, "request_script");
+}
+
+#[tokio::test]
+async fn request_script_matches_json_field_and_fails_over() {
+    let p1 = start(vec![Reply::Json {
+        status: 200,
+        body: json!({"unexpected": true}),
+    }])
+    .await;
+    let p2 = start(vec![Reply::Json {
+        status: 200,
+        body: json!({"ok": true}),
+    }])
+    .await;
+    let harness = harness(config_for(&[("p1", &p1.url), ("p2", &p2.url)], |cfg| {
+        cfg.mapped_models.get_mut("m").unwrap().request_script = Some(
+            r#"provider == "p1" && request["max_tokens"] == 42 && request["metadata"]["user"] == "vip""#.into(),
+        );
+    }))
+    .await;
+    let (status, body, _) = harness
+        .post(
+            "/claude/default/v1/messages",
+            json!({
+                "model": "m",
+                "max_tokens": 42,
+                "metadata": {"user": "vip"},
+                "messages": []
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("\"ok\":true"));
+    assert_eq!(*p1.hits.lock().unwrap(), 0);
+    assert_eq!(*p2.hits.lock().unwrap(), 1);
+    let row = harness.rows().into_iter().next().unwrap();
+    let attempts = harness.logs.attempts(&row.request_id).unwrap();
+    assert_eq!(attempts[0].outcome, "request_script");
+}
+
+#[tokio::test]
+async fn response_script_triggers_failover_on_400_message() {
+    let p1 = start(vec![Reply::Json {
+        status: 400,
+        body: json!({"error": {"message": "special upstream complaint"}}),
+    }])
+    .await;
+    let p2 = start(vec![Reply::Json {
+        status: 200,
+        body: json!({"ok": true}),
+    }])
+    .await;
+    let harness = harness(config_for(&[("p1", &p1.url), ("p2", &p2.url)], |cfg| {
+        cfg.mapped_models.get_mut("m").unwrap().response_script =
+            Some(r#"status == 400 && error_message.contains("special")"#.into());
+    }))
+    .await;
+    let (status, body, _) = harness
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "m", "messages": []}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("\"ok\":true"));
+    assert_eq!(*p2.hits.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn failed_target_can_store_detailed_request_and_response() {
+    let p1 = start(vec![Reply::Json {
+        status: 500,
+        body: json!({"error": {"message": "captured upstream failure"}}),
+    }])
+    .await;
+    let p2 = start(vec![Reply::Json {
+        status: 200,
+        body: json!({"ok": true}),
+    }])
+    .await;
+    let harness = harness(config_for(&[("p1", &p1.url), ("p2", &p2.url)], |cfg| {
+        cfg.mapped_models.get_mut("m").unwrap().targets[0].log_io_on_failure = true;
+    }))
+    .await;
+    let (status, _, _) = harness
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "m", "messages": [{"role": "user", "content": "hello"}]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let row = harness.rows().into_iter().next().unwrap();
+    let attempts = harness.logs.attempts(&row.request_id).unwrap();
+    assert!(
+        attempts[0]
+            .request_body
+            .as_deref()
+            .unwrap()
+            .contains("p1-remote")
+    );
+    assert!(
+        attempts[0]
+            .response_body
+            .as_deref()
+            .unwrap()
+            .contains("captured upstream failure")
+    );
+    assert!(attempts[1].request_body.is_none());
 }

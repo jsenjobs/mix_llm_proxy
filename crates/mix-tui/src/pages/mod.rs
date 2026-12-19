@@ -12,21 +12,60 @@ use std::rc::Rc;
 
 use nsh_core::prelude::*;
 
-use crate::app::{PAGES, Page, Ui};
+use crate::app::{PAGES, Page, Pane, Ui};
 
-/// Move the list cursor on the current page by `delta` rows.
+/// The target cursor of `model`.
+pub fn chain_cursor(ui: &Rc<Ui>, model: &str) -> usize {
+    ui.draft
+        .with(|draft| draft.chain_cursor.get(model).copied().unwrap_or(0))
+}
+
+fn set_chain_cursor(ui: &Rc<Ui>, model: &str, index: usize) {
+    ui.draft.update(|draft| {
+        draft.chain_cursor.insert(model.to_string(), index);
+    });
+}
+
+/// Length of the selected model's target chain.
+fn selected_chain_len(ui: &Rc<Ui>) -> (String, usize) {
+    let index = ui.selected_index(Page::Models);
+    ui.draft.with(|draft| {
+        let name = draft
+            .config
+            .mapped_models
+            .keys()
+            .nth(index)
+            .cloned()
+            .unwrap_or_default();
+        let len = draft
+            .config
+            .mapped_models
+            .get(&name)
+            .map(|model| model.targets.len())
+            .unwrap_or(0);
+        (name, len)
+    })
+}
+
+/// Move the list cursor on the current page (or the chain cursor when the
+/// detail panel owns the keyboard) by `delta` rows.
 pub fn move_selection(ui: &Rc<Ui>, delta: isize) {
-    let page = ui.page.get();
-    let count = row_count(ui, page);
-    if count == 0 {
+    if ui.sidebar_focused() {
+        next_page(ui, delta);
         return;
     }
-    // The logs page has as many rows as the database currently returns.
-    let count = if page == Page::Logs {
-        log_row_count(ui).min(count)
-    } else {
-        count
-    };
+    let page = ui.page.get();
+    if page == Page::Models && ui.detail_focused() {
+        let (name, len) = selected_chain_len(ui);
+        if len == 0 {
+            return;
+        }
+        let current = chain_cursor(ui, &name) as isize;
+        let next = (current + delta).clamp(0, len as isize - 1) as usize;
+        set_chain_cursor(ui, &name, next);
+        return;
+    }
+    let count = row_count(ui, page);
     if count == 0 {
         return;
     }
@@ -43,7 +82,85 @@ pub fn next_page(ui: &Rc<Ui>, delta: isize) {
         .unwrap_or(0) as isize;
     let count = PAGES.len() as isize;
     let next = (current + delta).rem_euclid(count) as usize;
-    ui.page.set(PAGES[next].0);
+    ui.goto(PAGES[next].0);
+}
+
+/// Move one level to the right: sidebar → page list → detail → edit.
+pub fn enter_level(ui: &Rc<Ui>) {
+    if ui.kit.with(|kit| kit.is_some())
+        || ui.help_open.get()
+        || ui.detail.with(|detail| detail.is_some())
+    {
+        return;
+    }
+    let page = ui.page.get();
+    let next = match ui.pane.get() {
+        Pane::Sidebar => Some(Pane::List),
+        Pane::List if page.has_detail() => Some(Pane::Detail),
+        Pane::List | Pane::Detail => None,
+    };
+    if let Some(next) = next {
+        ui.pane.set(next);
+        ui.status.set(
+            match next {
+                Pane::Sidebar => "焦点：左侧菜单",
+                Pane::List => "焦点：页面列表",
+                Pane::Detail => "焦点：详情",
+            }
+            .into(),
+        );
+    } else {
+        edit_selected(ui);
+    }
+}
+
+/// Move one level to the left: detail → page list → sidebar.
+pub fn back_level(ui: &Rc<Ui>) {
+    if ui.kit.with(|kit| kit.is_some())
+        || ui.help_open.get()
+        || ui.detail.with(|detail| detail.is_some())
+    {
+        return;
+    }
+    let next = match ui.pane.get() {
+        Pane::Detail => Pane::List,
+        Pane::List => Pane::Sidebar,
+        Pane::Sidebar => return,
+    };
+    ui.pane.set(next);
+    ui.status.set(
+        match next {
+            Pane::Sidebar => "焦点：左侧菜单",
+            Pane::List => "焦点：页面列表",
+            Pane::Detail => "焦点：详情",
+        }
+        .into(),
+    );
+}
+
+/// Tab cycles the hierarchy forward; Shift+Tab cycles it backward.
+pub fn cycle_pane(ui: &Rc<Ui>, forward: bool) {
+    let page = ui.page.get();
+    let levels: &[Pane] = if page.has_detail() {
+        &[Pane::Sidebar, Pane::List, Pane::Detail]
+    } else {
+        &[Pane::Sidebar, Pane::List]
+    };
+    let current = levels
+        .iter()
+        .position(|level| *level == ui.pane.get())
+        .unwrap_or(0) as isize;
+    let delta = if forward { 1 } else { -1 };
+    let next = levels[(current + delta).rem_euclid(levels.len() as isize) as usize];
+    ui.pane.set(next);
+    ui.status.set(
+        match next {
+            Pane::Sidebar => "焦点：左侧菜单",
+            Pane::List => "焦点：页面列表",
+            Pane::Detail => "焦点：详情",
+        }
+        .into(),
+    );
 }
 
 /// How many rows a page's list shows (0: no list).
@@ -51,87 +168,106 @@ pub fn row_count(ui: &Rc<Ui>, page: Page) -> usize {
     match page {
         Page::Providers => ui.draft.with(|d| d.config.providers.len()),
         Page::Models => ui.draft.with(|d| d.config.mapped_models.len()),
-        Page::Agents => 4,
-        Page::Settings => crate::pages::settings::ROW_COUNT,
-        Page::Logs => crate::pages::logs::LOG_ROWS,
+        Page::Agents => ui.draft.with(|draft| agents::refs(&draft.config).len()),
+        Page::Settings => settings::ROWS.len(),
+        Page::Logs => ui.log_rows.with(|rows| rows.len()),
         Page::Overview => 0,
     }
 }
 
-/// Move the selected item within its ordered list (provider order is a map,
-/// so only mapped-model chains and agent selections move).
+/// Move the selected item within its ordered list.
 pub fn move_item(ui: &Rc<Ui>, delta: isize) {
-    match ui.page.get() {
-        Page::Models => {
-            let index = ui.selected_index(Page::Models);
-            let protocol = ui.protocol_tab.get();
-            ui.draft.update(|draft| {
-                let name = draft
-                    .config
-                    .mapped_models
-                    .keys()
-                    .nth(index)
-                    .cloned()
-                    .unwrap_or_default();
-                if let Some(model) = draft.config.mapped_models.get_mut(&name) {
-                    let chain = model.chain_mut(protocol);
-                    let target_index = draft.chain_cursor.get(&(name.clone(), protocol.key().to_string())).copied().unwrap_or(0);
-                    if chain.len() > 1 {
-                        let to = (target_index as isize + delta).clamp(0, chain.len() as isize - 1) as usize;
-                        if to != target_index {
-                            let target = chain.remove(target_index);
-                            chain.insert(to, target);
-                            draft
-                                .chain_cursor
-                                .insert((name, protocol.key().to_string()), to);
-                        }
-                    }
-                    draft.dirty = true;
-                }
-            });
-        }
-        Page::Agents => {
-            // Agent 0 = codex, 1 = dsh; ordering is the mapped_models list
-            // itself, so J/K on an agent page does nothing yet.
-        }
-        _ => {}
+    if ui.page.get() != Page::Models || ui.kit.with(|kit| kit.is_some()) {
+        return;
     }
+    if !ui.detail_focused() {
+        let enter = crate::keys::action_keys(&ui.gateway.config.load().keys, "focus.enter");
+        ui.status
+            .set(format!("按 {enter} 进入详情后可调整链路顺序"));
+        return;
+    }
+    let (name, len) = selected_chain_len(ui);
+    if len <= 1 {
+        return;
+    }
+    let cursor = chain_cursor(ui, &name).min(len - 1);
+    let to = (cursor as isize + delta).clamp(0, len as isize - 1) as usize;
+    if to == cursor {
+        return;
+    }
+    ui.draft.update(|draft| {
+        let Some(model) = draft.config.mapped_models.get_mut(&name) else {
+            return;
+        };
+        if cursor < model.targets.len() && to < model.targets.len() {
+            let target = model.targets.remove(cursor);
+            model.targets.insert(to, target);
+        }
+        draft.chain_cursor.insert(name.clone(), to);
+        draft.dirty = true;
+    });
+    ui.status.set(format!("{} 链路：第 {} 位", name, to + 1));
 }
 
-/// How many rows the logs list actually has right now.
-pub fn log_row_count(ui: &Rc<Ui>) -> usize {
-    let filter = ui.log_filter.get();
-    ui.gateway
-        .logs
-        .recent(crate::pages::logs::LOG_ROWS, &filter)
-        .map(|rows| rows.len())
-        .unwrap_or(0)
+/// Reload the displayed log window. Pausing freezes this snapshot.
+pub fn refresh_log_snapshot(ui: &Ui) {
+    let rows = ui.log_rows.get_untracked();
+    let top = rows.first().map(|row| row.request_id.clone());
+    let previous = ui.log_top.get_untracked();
+    if ui.page.get() == Page::Logs && !ui.logs_paused.get_untracked() && top != previous {
+        let selected = ui.selected_index(Page::Logs);
+        if selected > 0 {
+            ui.select(Page::Logs, (selected + 1).min(rows.len().saturating_sub(1)));
+        }
+    }
+    ui.log_top.set(top);
+    ui.log_rows.set(rows);
 }
 
 /// Open the detail modal for the log row under the cursor.
 pub fn open_log_detail(ui: &Rc<Ui>) {
-    let index = ui.selected_index(Page::Logs);
     let filter = ui.log_filter.get();
-    let rows = ui.gateway.logs.recent(crate::pages::logs::LOG_ROWS, &filter).unwrap_or_default();
+    let rows = ui
+        .gateway
+        .logs
+        .recent(logs::MAX_ROWS, &filter)
+        .unwrap_or_default();
+    if rows.is_empty() {
+        ui.status.set("当前没有日志可查看".into());
+        return;
+    }
+    let index = ui.selected_index(Page::Logs).min(rows.len() - 1);
     let Some(row) = rows.into_iter().nth(index) else {
         return;
     };
-    let attempts = ui.gateway.logs.attempts(&row.request_id).unwrap_or_default();
+    let attempts = ui
+        .gateway
+        .logs
+        .attempts(&row.request_id)
+        .unwrap_or_default();
     ui.detail.set(Some((row, attempts)));
 }
 
 /// Move the cursor to the first (`last = false`) or last row of the page.
 pub fn jump_selection(ui: &Rc<Ui>, last: bool) {
-    let page = ui.page.get();
-    let count = row_count(ui, page);
-    if count == 0 {
+    if ui.sidebar_focused() {
+        ui.goto(if last {
+            PAGES[PAGES.len() - 1].0
+        } else {
+            PAGES[0].0
+        });
         return;
     }
-    let count = if page == Page::Logs {
-        log_row_count(ui).min(count)
-    } else {
-        count
-    };
+    let page = ui.page.get();
+    if page == Page::Models && ui.detail_focused() {
+        let (name, len) = selected_chain_len(ui);
+        if len == 0 {
+            return;
+        }
+        set_chain_cursor(ui, &name, if last { len - 1 } else { 0 });
+        return;
+    }
+    let count = row_count(ui, page);
     if count == 0 {
         return;
     }
@@ -144,7 +280,13 @@ pub fn toggle_logs_paused(ui: &Rc<Ui>) {
         return;
     }
     let paused = !ui.logs_paused.get();
+    if paused {
+        refresh_log_snapshot(ui);
+    }
     ui.logs_paused.set(paused);
+    if !paused {
+        refresh_log_snapshot(ui);
+    }
     ui.status.set(if paused {
         "日志已暂停".into()
     } else {
@@ -158,27 +300,47 @@ pub fn resume_logs(ui: &Rc<Ui>) {
         return;
     }
     ui.logs_paused.set(false);
+    refresh_log_snapshot(ui);
     ui.status.set("日志恢复实时".into());
 }
 
-/// Apply or revert an agent's managed configuration, then refresh status.
-pub fn takeover_action(ui: &Rc<Ui>, kind: mix_core::takeover::AgentKind, apply: bool) {
-    let config = ui.draft.with(|draft| draft.config.clone());
-    let paths = mix_core::takeover::TakeoverPaths::system();
-    let result = if apply {
-        mix_core::takeover::apply(&paths, &config, kind)
-    } else {
-        mix_core::takeover::revert(&paths, kind)
-    };
-    match result {
-        Ok(()) => ui.status.set(format!(
-            "{} {}",
-            kind.key(),
-            if apply { "已应用" } else { "已还原" }
-        )),
-        Err(error) => ui.status.set(format!("{} 操作失败: {error}", kind.key())),
+/// Toggle the "errors only" log filter.
+pub fn toggle_log_errors(ui: &Rc<Ui>) {
+    if ui.page.get() != Page::Logs {
+        return;
     }
-    refresh_takeover(ui);
+    let active = ui.log_filter.with(|filter| filter.min_status.is_some());
+    ui.log_filter.update(|filter| {
+        filter.min_status = if active { None } else { Some(400) };
+    });
+    refresh_log_snapshot(ui);
+    ui.select(Page::Logs, 0);
+    ui.status.set(if active {
+        "日志过滤：全部".into()
+    } else {
+        "日志过滤：仅错误（状态码 ≥ 400）".into()
+    });
+}
+
+/// Add the item the current page creates: a provider, a mapped model, a
+/// target on the detail panel, or an agent mapping.
+pub fn add_selected(ui: &Rc<Ui>) {
+    if ui.kit.with(|kit| kit.is_some()) {
+        ui.status.set("请先保存或取消当前弹窗".into());
+        return;
+    }
+    if ui.sidebar_focused() {
+        let enter = crate::keys::action_keys(&ui.gateway.config.load().keys, "focus.enter");
+        ui.status.set(format!("先按 {enter} 进入当前页面"));
+        return;
+    }
+    match ui.page.get() {
+        Page::Providers => add_provider(ui),
+        Page::Models if ui.detail_focused() => modals::add_target(ui),
+        Page::Models => modals::add_model(ui),
+        Page::Agents => modals::add_agent(ui),
+        _ => ui.status.set("本页没有可新增的内容".into()),
+    }
 }
 
 /// Add a new provider row and open it for editing.
@@ -186,6 +348,7 @@ pub fn add_provider(ui: &Rc<Ui>) {
     if ui.page.get() != Page::Providers {
         return;
     }
+    let mut added = None;
     ui.draft.update(|draft| {
         let mut index = draft.config.providers.len() + 1;
         let mut name = format!("provider{index}");
@@ -196,19 +359,70 @@ pub fn add_provider(ui: &Rc<Ui>) {
         draft
             .config
             .providers
-            .insert(name, mix_core::config::Provider::default());
+            .insert(name.clone(), mix_core::config::Provider::default());
+        draft.dirty = true;
+        added = Some(name);
+    });
+    if let Some(name) = added {
+        let index = ui
+            .draft
+            .with(|draft| draft.config.providers.keys().position(|key| key == &name));
+        if let Some(index) = index {
+            ui.select(Page::Providers, index);
+        }
+    }
+    modals::edit_provider(ui);
+    ui.status.set(format!(
+        "已新增供应商：填入 Base URL 与 API Key，{} 保存",
+        crate::keys::save_label(&ui.gateway.config.load().keys)
+    ));
+}
+
+/// Delete the selected item (provider or mapped model).
+pub fn delete_selected(ui: &Rc<Ui>) {
+    if ui.kit.with(|kit| kit.is_some()) {
+        return;
+    }
+    if ui.sidebar_focused() {
+        let enter = crate::keys::action_keys(&ui.gateway.config.load().keys, "focus.enter");
+        ui.status.set(format!("先按 {enter} 进入当前页面"));
+        return;
+    }
+    match ui.page.get() {
+        Page::Providers => delete_provider(ui),
+        Page::Models if ui.detail_focused() => modals::delete_target(ui),
+        Page::Models => delete_model(ui),
+        Page::Agents => delete_harness_profile(ui),
+        _ => ui.status.set("本页没有可删除的内容".into()),
+    }
+}
+
+fn delete_harness_profile(ui: &Rc<Ui>) {
+    let Some((selected, profile_config)) = agents::selected(ui) else {
+        return;
+    };
+    if profile_config.status == mix_core::config::HarnessStatus::Takeover {
+        let _ =
+            mix_core::takeover::revert(&mix_core::takeover::TakeoverPaths::system(), selected.kind);
+    }
+    ui.draft.update(|draft| {
+        agents::configs_mut(selected.kind, &mut draft.config)
+            .configs
+            .retain(|profile| profile.name != selected.name);
         draft.dirty = true;
     });
-    let index = row_count(ui, Page::Providers).saturating_sub(1);
-    ui.select(Page::Providers, index);
-    edit_selected(ui);
+    let count = row_count(ui, Page::Agents);
+    ui.select(Page::Agents, count.saturating_sub(1));
+    ui.pane.set(Pane::List);
+    ui.status.set(format!(
+        "已删除 {}/{}，按保存键写入配置",
+        selected.kind.key(),
+        selected.name
+    ));
 }
 
 /// Delete the selected provider after clearing its references.
-pub fn delete_selected(ui: &Rc<Ui>) {
-    if ui.page.get() != Page::Providers {
-        return;
-    }
+pub fn delete_provider(ui: &Rc<Ui>) {
     let index = ui.selected_index(Page::Providers);
     let Some(name) = ui
         .draft
@@ -219,24 +433,22 @@ pub fn delete_selected(ui: &Rc<Ui>) {
     let used: Vec<String> = ui.draft.with(|d| {
         let mut used = Vec::new();
         for (model, mapped) in &d.config.mapped_models {
-            for protocol in [
-                mix_core::protocol::Protocol::Messages,
-                mix_core::protocol::Protocol::Responses,
-                mix_core::protocol::Protocol::Chat,
-            ] {
-                if mapped.chain(protocol).iter().any(|t| t.provider == name) {
-                    used.push(format!("{model}/{}", protocol.key()));
-                }
+            if mapped.targets.iter().any(|target| target.provider == name) {
+                used.push(model.clone());
             }
         }
         used
     });
     if !used.is_empty() {
-        ui.status
-            .set(format!("{name} 仍被引用（{}），先删除这些目标", used.join(", ")));
+        ui.status.set(format!(
+            "{name} 仍被引用（{}），先删除这些目标",
+            used.join(", ")
+        ));
         return;
     }
-    let removed = ui.draft.with(|draft| draft.config.providers.contains_key(&name));
+    let removed = ui
+        .draft
+        .with(|draft| draft.config.providers.contains_key(&name));
     if removed {
         ui.draft.update(|draft| {
             draft.config.providers.remove(&name);
@@ -250,8 +462,142 @@ pub fn delete_selected(ui: &Rc<Ui>) {
     }
 }
 
-/// Re-probe the selected provider (protocols, models, usage).
+/// Delete the selected mapped model and clean agent references.
+fn delete_model(ui: &Rc<Ui>) {
+    let index = ui.selected_index(Page::Models);
+    let Some(name) = ui
+        .draft
+        .with(|d| d.config.mapped_models.keys().nth(index).cloned())
+    else {
+        return;
+    };
+    ui.draft.update(|draft| {
+        draft.config.mapped_models.remove(&name);
+        for (_, configs) in draft.config.agents.iter_mut() {
+            for profile in &mut configs.configs {
+                profile.mapped_models.retain(|model| model != &name);
+                profile.roles.retain(|_, model| model != &name);
+            }
+        }
+        draft.chain_cursor.remove(&name);
+        draft.dirty = true;
+    });
+    let count = row_count(ui, Page::Models);
+    ui.select(Page::Models, index.min(count.saturating_sub(1)));
+    ui.pane.set(Pane::List);
+    ui.status
+        .set(format!("已删除映射模型 {name}，按保存键写入配置"));
+}
+
+/// Cycle one named profile: off → HTTP-only → takeover → off. A harness can
+/// have only one takeover profile; enabling takeover demotes the previous one
+/// to HTTP-only.
+pub fn toggle_selected(ui: &Rc<Ui>) {
+    if ui.kit.with(|kit| kit.is_some()) {
+        crate::pages::modals::toggle_focused(ui);
+        return;
+    }
+    if ui.sidebar_focused() {
+        return;
+    }
+    if ui.page.get() != Page::Agents {
+        return;
+    }
+    let Some((selected, _)) = agents::selected(ui) else {
+        return;
+    };
+    let kind = selected.kind;
+    let name = selected.name;
+    let mut config = ui.draft.with(|draft| draft.config.clone());
+    let previous = agents::profile(&config, kind, &name)
+        .map(|profile| profile.status)
+        .unwrap_or(mix_core::config::HarnessStatus::Off);
+    let next = match previous {
+        mix_core::config::HarnessStatus::Off => mix_core::config::HarnessStatus::Http,
+        mix_core::config::HarnessStatus::Http if kind.supports_takeover() => {
+            mix_core::config::HarnessStatus::Takeover
+        }
+        mix_core::config::HarnessStatus::Http => mix_core::config::HarnessStatus::Off,
+        mix_core::config::HarnessStatus::Takeover => mix_core::config::HarnessStatus::Off,
+    };
+    let all_models: Vec<String> = config.mapped_models.keys().cloned().collect();
+    {
+        if next == mix_core::config::HarnessStatus::Takeover {
+            for profile in &mut agents::configs_mut(kind, &mut config).configs {
+                if profile.name != name
+                    && profile.status == mix_core::config::HarnessStatus::Takeover
+                {
+                    profile.status = mix_core::config::HarnessStatus::Http;
+                }
+            }
+        }
+        if let Some(profile) = agents::profile_mut(&mut config, kind, &name) {
+            if next != mix_core::config::HarnessStatus::Off && profile.mapped_models.is_empty() {
+                if agents::has_named_roles(kind) {
+                    if profile.roles.is_empty()
+                        && let Some(first) = all_models.first()
+                    {
+                        profile.roles.insert("default".to_string(), first.clone());
+                    }
+                    let referenced: Vec<String> = profile.roles.values().cloned().collect();
+                    profile.mapped_models = all_models
+                        .iter()
+                        .filter(|model| referenced.contains(model))
+                        .cloned()
+                        .collect();
+                } else {
+                    profile.mapped_models = all_models.clone();
+                    if let (Some(role), Some(first)) =
+                        (kind.roles().first(), profile.mapped_models.first())
+                    {
+                        profile.roles.insert((*role).to_string(), first.clone());
+                    }
+                }
+            }
+            profile.status = next;
+        }
+    }
+    if let Some(error) = config.validate().into_iter().next() {
+        ui.status.set(format!(
+            "无法切换 {}/{}: {} — {}",
+            kind.key(),
+            name,
+            error.field,
+            error.message
+        ));
+        return;
+    }
+    let paths = mix_core::takeover::TakeoverPaths::system();
+    let result = if next == mix_core::config::HarnessStatus::Takeover {
+        mix_core::takeover::apply(&paths, &config, kind)
+    } else if previous == mix_core::config::HarnessStatus::Takeover {
+        mix_core::takeover::revert(&paths, kind)
+    } else {
+        Ok(())
+    };
+    if let Err(error) = result {
+        ui.status
+            .set(format!("{}/{} 切换失败: {error}", kind.key(), name,));
+        return;
+    }
+    ui.draft.update(|draft| {
+        draft.config = config;
+        draft.dirty = true;
+    });
+    save(ui);
+    refresh_takeover(ui);
+    ui.status
+        .set(format!("{}/{}: {}", kind.key(), name, next.label()));
+}
+
+/// Re-probe the selected provider (protocols, models, usage) or, on a
+/// model's target, that target's provider.
 pub fn probe_selected(ui: &Rc<Ui>) {
+    if ui.sidebar_focused() {
+        let enter = crate::keys::action_keys(&ui.gateway.config.load().keys, "focus.enter");
+        ui.status.set(format!("先按 {enter} 进入当前页面"));
+        return;
+    }
     let page = ui.page.get();
     let name = match page {
         Page::Providers => {
@@ -259,9 +605,21 @@ pub fn probe_selected(ui: &Rc<Ui>) {
             ui.draft
                 .with(|d| d.config.providers.keys().nth(index).cloned())
         }
+        Page::Models if ui.detail_focused() => {
+            let index = ui.selected_index(Page::Models);
+            ui.draft.with(|draft| {
+                let name = draft.config.mapped_models.keys().nth(index)?.clone();
+                let model = draft.config.mapped_models.get(&name)?;
+                model
+                    .targets
+                    .get(draft.chain_cursor.get(&name).copied().unwrap_or(0))
+                    .map(|target| target.provider.clone())
+            })
+        }
         _ => None,
     };
     let Some(name) = name else {
+        ui.status.set("先把光标放到一个供应商或目标上".into());
         return;
     };
     let config = ui.draft.with(|d| d.config.clone());
@@ -274,280 +632,106 @@ pub fn probe_selected(ui: &Rc<Ui>) {
             ui.probe_cache.update(|cache| {
                 cache.0.insert(provider.clone(), report.clone());
             });
+            let was_dirty = ui.draft.with(|draft| draft.dirty);
+            let changed = std::cell::Cell::new(false);
+            ui.draft.update(|draft| {
+                if draft.config.apply_probe_report(&provider, &report) {
+                    draft.dirty = true;
+                    changed.set(true);
+                }
+            });
+            let snapshot = ui.probe_cache.get();
+            ui.gateway.store_probe(&provider, &snapshot);
+            if changed.get() && !was_dirty {
+                save(&ui);
+            }
             let usage = report
                 .usage
                 .as_ref()
-                .map(|u| u.lines.join(" · "))
+                .map(mix_core::probe::UsageReport::summary)
                 .unwrap_or_else(|| "无用量接口".into());
+            let save_label = crate::keys::save_label(&ui.gateway.config.load().keys);
+            let save_hint = format!(" · 按 {save_label} 保存配置");
             ui.status.set(format!(
-                "{}: {} 个模型, {} 项非空协议, 用量 {}",
+                "{}: 已覆盖 {} 个模型, {} 项协议, 用量 {}{}",
                 provider,
                 report.models.len(),
                 report.protocols.len(),
-                usage
+                usage,
+                if changed.get() && was_dirty {
+                    save_hint.as_str()
+                } else {
+                    ""
+                }
             ));
         }
     });
 }
 
-/// Open the inline editor for the selected provider.
+/// Open the editor for the selected item.
 pub fn edit_selected(ui: &Rc<Ui>) {
-    // With a modal open, the edit key's job is to save it.
+    // With a modal open, Enter opens the chooser on a select field (or
+    // confirms the open chooser), otherwise it saves the form.
     if ui.kit.with(|kit| kit.is_some()) {
-        modals::commit(ui);
+        modals::enter_focused(ui);
         return;
     }
     if ui.detail.with(|detail| detail.is_some()) {
         ui.detail.set(None);
         return;
     }
+    if ui.sidebar_focused() {
+        enter_level(ui);
+        return;
+    }
     match ui.page.get() {
         Page::Settings => {
             modals::edit_setting(ui);
-            return;
         }
         Page::Agents => {
             modals::edit_agent(ui);
-            return;
         }
         Page::Providers => {
             modals::edit_provider(ui);
-            return;
+        }
+        Page::Models if ui.detail_focused() => {
+            modals::edit_target(ui);
+        }
+        Page::Models => {
+            modals::edit_model(ui);
         }
         Page::Logs => {
             open_log_detail(ui);
-            return;
         }
-        _ => return,
+        _ => {}
     }
-    #[allow(unreachable_code)]
-    if ui.editor.get().is_some() {
-        commit_editor(ui);
-        return;
-    }
-    let index = ui.selected_index(Page::Providers);
-    let Some((name, provider)) = ui.draft.with(|d| {
-        d.config
-            .providers
-            .iter()
-            .nth(index)
-            .map(|(name, provider)| (name.clone(), provider.clone()))
-    }) else {
-        return;
-    };
-    let editor = crate::app::Editor {
-        name: name.clone(),
-        name_value: signal(name.clone()),
-        base_value: signal(provider.base_url.clone()),
-        key_value: signal(provider.api_key.clone()),
-    };
-    ui.editor_field.set(crate::app::EditorField::Name);
-    ui.editor.set(Some(editor));
-    ui.status.set(format!("编辑 {name}：Tab 切换字段，Enter 保存，Esc 取消"));
 }
 
-/// Write the open editor back into the draft.
-pub fn commit_editor(ui: &Rc<Ui>) {
-    if ui.kit.with(|kit| kit.is_some()) {
-        modals::commit(ui);
+/// Edit the object itself without descending into its children. For mapped
+/// models this is the external model; the enter key continues into the target chain.
+pub fn edit_current_item(ui: &Rc<Ui>) {
+    if ui.kit.with(|kit| kit.is_some()) || ui.sidebar_focused() {
         return;
     }
-    if ui.page.get() == Page::Settings {
-        crate::pages::settings::commit_editor(ui);
-        return;
+    match ui.page.get() {
+        Page::Models => modals::edit_model(ui),
+        Page::Providers => modals::edit_provider(ui),
+        Page::Agents => modals::edit_agent(ui),
+        Page::Settings => modals::edit_setting(ui),
+        _ => {}
     }
-    if ui.page.get() == Page::Agents {
-        commit_agent_editor(ui);
-        return;
-    }
-    let Some(editor) = ui.editor.get() else {
-        return;
-    };
-    let new_name = editor.name_value.get().trim().to_string();
-    let base = editor.base_value.get().trim().to_string();
-    let key = editor.key_value.get().trim().to_string();
-    if new_name.is_empty() {
-        ui.status.set("供应商名称不能为空".into());
-        return;
-    }
-    let old_name = editor.name.clone();
-    ui.draft.update(|draft| {
-        if let Some(mut provider) = draft.config.providers.remove(&old_name) {
-            provider.base_url = base;
-            provider.api_key = key;
-            draft.config.providers.insert(new_name.clone(), provider);
-        }
-        draft.dirty = true;
-    });
-    ui.editor.set(None);
-    ui.status.set(format!("{new_name} 已修改，按保存键写入配置"));
-}
-
-/// Open the selected agent for editing: enable flag, mapped models, roles.
-pub fn edit_agent(ui: &Rc<Ui>) {
-    if ui.page.get() != Page::Agents {
-        return;
-    }
-    if ui.agent_editor.with(|editor| editor.is_some()) {
-        commit_agent_editor(ui);
-        return;
-    }
-    let kind = selected_agent(ui);
-    let config = ui.draft.with(|draft| draft.config.clone());
-    let agent = match kind {
-        mix_core::takeover::AgentKind::Codex => &config.agents.codex,
-        mix_core::takeover::AgentKind::Dsh => &config.agents.dsh,
-        mix_core::takeover::AgentKind::Claude => &config.agents.claude,
-        mix_core::takeover::AgentKind::Opencode => &config.agents.opencode,
-    };
-    let role_names: &[&str] = match kind {
-        mix_core::takeover::AgentKind::Claude => &["sonnet", "opus", "fable", "haiku"],
-        _ => &["default"],
-    };
-    let mut fields = vec![crate::app::AgentField {
-        label: "开启代理（true/false）",
-        value: signal(if agent.enabled { "true" } else { "false" }.to_string()),
-    }];
-    fields.push(crate::app::AgentField {
-        label: "映射模型（逗号分隔）",
-        value: signal(agent.mapped_models.join(", ")),
-    });
-    for role in role_names {
-        fields.push(crate::app::AgentField {
-            label: match *role {
-                "default" => "默认角色模型",
-                "sonnet" => "sonnet 角色模型",
-                "opus" => "opus 角色模型",
-                "fable" => "fable 角色模型",
-                _ => "haiku 角色模型",
-            },
-            value: signal(agent.roles.get(*role).cloned().unwrap_or_default()),
-        });
-    }
-    ui.agent_editor.set(Some(crate::app::AgentEditor {
-        kind,
-        fields,
-        focus: signal(0),
-    }));
-    ui.status.set(format!(
-        "编辑 {}：Tab 切换字段，Enter 保存到草稿，Esc 取消",
-        kind.key()
-    ));
-}
-
-/// Write the agent editor back into the draft.
-pub fn commit_agent_editor(ui: &Rc<Ui>) {
-    let Some(editor) = ui.agent_editor.get() else {
-        return;
-    };
-    let enabled_text = editor
-        .fields
-        .first()
-        .map(|field| field.value.get())
-        .unwrap_or_default();
-    let enabled = match enabled_text.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "开" | "yes" | "on" => true,
-        "false" | "0" | "关" | "no" | "off" | "" => false,
-        other => {
-            ui.status.set(format!(
-                "{}：开启代理只接受 true 或 false（收到 `{other}`）",
-                editor.kind.key()
-            ));
-            return;
-        }
-    };
-    let models: Vec<String> = editor
-        .fields
-        .get(1)
-        .map(|field| {
-            field
-                .value
-                .get()
-                .split([',', '，'])
-                .map(str::trim)
-                .filter(|model| !model.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let role_fields = &editor.fields[2.min(editor.fields.len())..];
-    let roles: std::collections::BTreeMap<String, String> = role_fields
-        .iter()
-        .filter_map(|field| {
-            let role = match field.label {
-                "默认角色模型" => "default",
-                "sonnet 角色模型" => "sonnet",
-                "opus 角色模型" => "opus",
-                "fable 角色模型" => "fable",
-                "haiku 角色模型" => "haiku",
-                _ => return None,
-            };
-            let value = field.value.get().trim().to_string();
-            (!value.is_empty()).then(|| (role.to_string(), value))
-        })
-        .collect();
-    ui.draft.update(|draft| {
-        let agent = match editor.kind {
-            mix_core::takeover::AgentKind::Codex => &mut draft.config.agents.codex,
-            mix_core::takeover::AgentKind::Dsh => &mut draft.config.agents.dsh,
-            mix_core::takeover::AgentKind::Claude => &mut draft.config.agents.claude,
-            mix_core::takeover::AgentKind::Opencode => &mut draft.config.agents.opencode,
-        };
-        agent.enabled = enabled;
-        agent.mapped_models = models;
-        agent.roles = roles;
-        draft.dirty = true;
-    });
-    ui.agent_editor.set(None);
-    ui.status
-        .set(format!("{} 已修改，按保存键写入配置", editor.kind.key()));
-}
-
-/// Move the agent editor's focus to the next field.
-pub fn next_agent_field(ui: &Rc<Ui>) {
-    let Some(editor) = ui.agent_editor.get() else {
-        return;
-    };
-    let count = editor.fields.len().max(1);
-    editor.focus.update(|focus| *focus = (*focus + 1) % count);
 }
 
 /// Leave the editor without saving.
 pub fn cancel_editor(ui: &Rc<Ui>) {
     if ui.kit.with(|kit| kit.is_some()) || ui.detail.with(|detail| detail.is_some()) {
         modals::cancel(ui);
-        return;
     }
-    if ui.agent_editor.with(|editor| editor.is_some()) {
-        ui.agent_editor.set(None);
-        ui.status.set("已取消编辑".into());
-        return;
-    }
-    if ui.setting_editor.with(|editor| editor.is_some()) {
-        ui.setting_editor.set(None);
-        ui.status.set("已取消编辑".into());
-        return;
-    }
-    ui.editor.set(None);
-    ui.status.set("已取消编辑".into());
 }
 
-/// Move the editor's focus to the next field.
-pub fn next_editor_field(ui: &Rc<Ui>) {
-    let next = if ui.editor_field.get() == crate::app::EditorField::ApiKey {
-        crate::app::EditorField::Name
-    } else if ui.editor_field.get() == crate::app::EditorField::Name {
-        crate::app::EditorField::BaseUrl
-    } else {
-        crate::app::EditorField::ApiKey
-    };
-    ui.editor_field.set(next);
-}
-
-/// The agent the Agent page's cursor points at, in the page's own order.
-pub fn selected_agent(ui: &Rc<Ui>) -> mix_core::takeover::AgentKind {
-    let index = ui.selected_index(Page::Agents);
-    agents::AGENT_ORDER[index.min(agents::AGENT_ORDER.len() - 1)]
+/// The named harness profile under the Harness page cursor.
+pub fn selected_agent(ui: &Rc<Ui>) -> Option<agents::HarnessRef> {
+    agents::selected(ui).map(|(selected, _)| selected)
 }
 
 /// Recompute every agent's takeover status for display.
@@ -568,13 +752,14 @@ pub fn save(ui: &Rc<Ui>) {
     let config = ui.draft.with(|draft| draft.config.clone());
     let errors = config.validate();
     if let Some(first) = errors.first() {
-        ui.status.set(format!("保存失败: {first}"));
+        ui.status
+            .set(format!("保存失败: {} — {}", first.field, first.message));
         return;
     }
     match ui.gateway.save(&config) {
         Ok(()) => {
             ui.draft.update(|draft| draft.dirty = false);
-            ui.status.set("已保存".into());
+            ui.status.set("已保存并热切换".into());
         }
         Err(error) => ui.status.set(format!("保存失败: {error}")),
     }

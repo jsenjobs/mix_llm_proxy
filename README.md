@@ -1,17 +1,17 @@
 # mix_llm_proxy
 
-一个常驻本机的统一 LLM 网关 + TUI。对外提供 Anthropic Messages、OpenAI Responses、OpenAI Chat Completions 三种标准端点，对内按「对外模型 × 协议」的有序目标链路由到多个第三方供应商，带故障转移、脚本判定、熔断和 SQLite 请求日志。
+一个常驻本机的统一 LLM 网关 + TUI。对外提供 Anthropic Messages、OpenAI Responses、OpenAI Chat Completions 三种标准端点，按「供应商模型 → 外部映射模型 → Harness」三层配置路由，带故障转移、脚本判定、熔断和 SQLite 请求日志。
 
 ## 特性
 
-- **供应商**：只填 base URL + API key。协议与模型清单自动探测（保存/启动/手动刷新时）。
-- **映射模型**：一个 `mapped_model` = 一个对外模型 id；每个协议一条有序目标链，同协议同模型的多个供应商自动故障转移。
+- **供应商层**：一条供应商记录保存 base URL、API key、探测到的协议、模型清单与用量；保存或启动时自动探测并持久化模型能力。
+- **映射模型层**：一个外部模型 id 对应一条有序供应商模型链；链路本身不携带协议，运行时按供应商模型的协议能力过滤，同协议目标按配置顺序故障转移。
 - **故障转移**：默认按状态码（408/429/500/502/503/504）与传输/首字节超时；401/403 可配；也可写 Rhai 脚本按响应内容判断。
 - **熔断**：连续失败或错误率超阈值 → 冷却 → 半开探测；全链冷却时直接返回归一化 503，不空打上游。
 - **流式**：首个内容事件前可转移；一旦提交只透传，错误以 SSE 事件收尾。
-- **Agent 接管**：codex、claude、opencode、dsh 都可一键写入/还原配置（先备份）；只有开启代理并点应用才写文件。
-- **日志**：SQLite（requests + attempts），TUI 实时查看、过滤、看每次尝试。
-- **TUI**：nsh（Native Shell）渲染在终端上；快捷键内置 `traditional` 与 `vim` 两套，可逐项覆盖。
+- **Harness 层**：每个 Harness 可有多套命名配置。配置状态分为「关闭 / 仅提供 HTTP / 接管」；同一 Harness 最多一套接管配置。所有配置共用同一个监听端口，通过 `/{harness}/{配置名}/v1/...` 路径区分。
+- **日志**：SQLite（requests + attempts），TUI 实时查看、过滤和每次尝试；记录本地时间、Harness/配置、客户端、会话、流式/非流式、供应商与实际模型、状态、首字延迟、总耗时、输入/输出/缓存/推理 tokens，并按生成阶段计算 `tok/s`。
+- **TUI**：nsh（Native Shell）渲染在终端上；快捷键内置 `traditional`（方向键 + 字母）与 `vim`（`hjkl`）两套，可逐项覆盖。底部提示会同时显示相反方向（如 `j/k`、`↑/↓`），保存键跟随当前预设（两套预设均为 `s`，文本框内按 Enter 也可保存）。映射模型页中 Enter（或预设的进入键）进入下级故障转移链，外部模型自身用 `e` 编辑。
 
 ## 构建
 
@@ -20,6 +20,31 @@ cargo build --release
 ```
 
 要求 Rust 1.97+（nsh 0.5 的下限）。
+
+## 安装（macOS Apple Silicon / Homebrew）
+
+推送 `v*.*.*` 标签会触发 `.github/workflows/release.yml`：先运行完整 workspace 测试，再构建 `aarch64-apple-darwin` 发布二进制、创建 GitHub Release，并用 `scripts/publish-homebrew.sh` 更新 Homebrew tap 中的 `Formula/mix-llm-proxy.rb`。目前只发布 Apple Silicon（arm64）版本，不支持 Intel macOS。
+
+安装：
+
+```bash
+brew tap jsenjobs/tap
+brew install mix-llm-proxy
+```
+
+发版：
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+首次配置 Homebrew 自动发布（仓库维护者）：
+
+1. 在 GitHub 创建 `jsenjobs/homebrew-tap` 仓库（`main` 分支，可只放一个 README）。
+2. 创建一个 fine-grained PAT，只授权该 tap 仓库的 `Contents: Read and write`。
+3. 在源码仓库的 Actions secrets 中添加 `HOMEBREW_TAP_TOKEN`。
+4. 可选：在 Actions variables 中添加 `HOMEBREW_TAP_REPOSITORY`（默认 `<owner>/homebrew-tap`，可用 `owner/repo` 指定其他 tap）。
 
 ## 用法
 
@@ -40,7 +65,15 @@ mix-llm-proxy probe opendesign  # 探测某个供应商支持哪些协议、模�
 
 ## 配置
 
-配置在 TUI 里编辑（供应商页、映射模型页、Agent 页、设置页），保存即写入数据库的 `settings` 表并热切换，无需重启。
+配置在 TUI 里编辑（供应商页、映射模型页、Harness 页、设置页），保存即写入数据库的 `settings` 表并热切换，无需重启。
+
+### 供应商模型：保存的快照，不是每次打开页面实时拉取
+
+- 请求 `/models` 的探测完成后，模型清单会写入 `providers.<name>.models`，同时写入 `probe_cache`，因此服务重启后可直接恢复。
+- 自动探测时机：启动时、供应商连接信息保存时。
+- 手动刷新：供应商页按 `r`，或点击详情右上角「r 刷新模型」。
+- 刷新成功后，用新的 `/models` 结果**整体覆盖**该供应商的模型清单；协议集合也同步覆盖。
+- 如果 `/models` 请求失败，会保留上一次成功清单，避免一次网络故障清空映射下拉框。
 
 数据库里的配置就是以下 TOML 结构（`SELECT value FROM settings WHERE key='config'`）：
 
@@ -51,37 +84,54 @@ listen = "127.0.0.1:15722"
 [providers.opendesign]
 base_url = "https://amr-link.open-design.ai/v1"
 api_key = "sk-..."
+# 探测后自动写入，也会随 probe_cache 一起恢复
+protocols = ["messages", "responses", "chat"]
+[[providers.opendesign.models]]
+id = "deepseek-v4.1-flash"
+context_window = 128000
+protocols = ["messages", "responses", "chat"]
 
 [mapped_models."deepseek-v4.1-flash"]
-display_name = "DeepSeek V4.1 Flash"
+# 可选：请求发出前拦截；返回 true 时跳过当前供应商模型
+request_script = '''
+provider == "opendesign" && request["max_tokens"] == 8000
+'''
+# 可选：响应返回后拦截；返回 true 时故障转移
+response_script = '''
+status == 400 && error_message.contains("unsupported")
+'''
 
-[[mapped_models."deepseek-v4.1-flash".responses]]
+[[mapped_models."deepseek-v4.1-flash".targets]]
 provider = "opendesign"
 model = "deepseek-v4.1-flash"
-[[mapped_models."deepseek-v4.1-flash".responses]]
+# 默认 false；开启后仅该目标失败时保存完整请求/响应参数
+log_io_on_failure = false
+[[mapped_models."deepseek-v4.1-flash".targets]]
 provider = "opendesign"
 model = "deepseek-v4.1-flash-eco"
 
-[[mapped_models."deepseek-v4.1-flash".messages]]
-provider = "opendesign"
-model = "deepseek-v4.1-flash"
-
-# 可选：按响应内容判断是否转移
-failover_script = '''
-status == 500 || error_message.contains("overloaded")
-'''
-
 [agents.codex]
-enabled = true
+[[agents.codex.configs]]
+name = "default"
+status = "takeover"       # off | http | takeover
 mapped_models = ["deepseek-v4.1-flash"]
-[agents.codex.roles]
+[agents.codex.configs.roles]
+default = "deepseek-v4.1-flash"
+
+[[agents.codex.configs]]
+name = "work"
+status = "http"
+mapped_models = ["deepseek-v4.1-flash"]
+[agents.codex.configs.roles]
 default = "deepseek-v4.1-flash"
 
 [agents.dsh]
-enabled = true
+[[agents.dsh.configs]]
+name = "default"
+status = "takeover"
 mapped_models = ["deepseek-v4.1-flash"]
 profiles = ["tui"]
-[agents.dsh.roles]
+[agents.dsh.configs.roles]
 default = "deepseek-v4.1-flash"
 
 [keys]
@@ -89,6 +139,47 @@ preset = "traditional"   # 或 "vim"
 ```
 
 ## 接入客户端
+
+### Harness HTTP 路径与三种状态
+
+- `off`：不开放该配置的 HTTP 路由。
+- `http`：开放 `/{harness}/{配置名}/v1/...`，但不修改 Harness 配置文件。启动 Harness 时临时指定这个 base URL 即可使用。
+- `takeover`：开放同样的 HTTP 路由，并把该配置写入 Harness 默认配置（写前备份）。
+- 同一个 Harness 只允许一个 `takeover` 配置；切换接管时会自动把原接管配置降为 `http`。
+- Claude Code 与 Claude Desktop 的角色名 `default/sonnet/opus/fable/haiku` 是固定的（`default` 即无名默认模型），TUI 中只选择每个角色对应的映射模型，暴露列表自动由角色推导；其它 Harness 不需要角色名，编辑表单通过独立的「选择映射模型」多选弹层选择，表单里只平铺展示已选模型，未选的模型不显示。
+
+例如：
+
+```text
+http://127.0.0.1:15722/codex/default/v1/responses
+http://127.0.0.1:15722/codex/work/v1/models
+http://127.0.0.1:15722/claude/default/v1/messages
+http://127.0.0.1:15722/opencode/default/v1/chat/completions
+http://127.0.0.1:15722/gemini/default/v1beta/models/gemini-2.5-flash:generateContent
+http://127.0.0.1:15722/openclaw/default/v1/chat/completions
+http://127.0.0.1:15722/pi/default/v1/chat/completions
+http://127.0.0.1:15722/hermes/default/v1/chat/completions
+http://127.0.0.1:15722/dsh/default/v1/messages
+```
+
+当前内置 Harness 与 cc-switch 最新应用列表对齐：`claude`、`claude-desktop`、`codex`、`gemini`、`grokbuild`、`opencode`、`openclaw`、`hermes`、`pi`、`mcode`、`kimi`、`dsh`、`agy`、`omp`、`copilot`、`workbuddy`、`codebuddy`、`zcode`、`qoder`。Claude Desktop 的平台配置结构特殊，只提供 HTTP 路由、模型暴露与固定角色映射，不提供自动接管；其余 Harness 都有原生配置适配器。
+
+Harness 元数据统一登记在 `crates/mix-core/src/takeover/mod.rs` 的 `HARNESS_SPECS`：
+
+```rust
+HarnessSpec {
+    key: "example",
+    display_name: "Example CLI",
+    icon: "◇",
+    protocol: Protocol::Chat,
+    roles: &["default"],
+    apply: example::apply,
+    revert: example::revert,
+    status: example::status,
+}
+```
+
+新增一个支持现有协议的 Harness 时，只需要实现对应 `apply/revert/status` 接管适配器并增加这一条注册项。配置存储使用 `agents.<key>` 映射，路由、profile 列表、角色选择、快捷键、HTTP 暴露和状态自检都由注册表驱动，不再需要修改固定枚举或 `AgentsConfig` 字段。需要新协议时，注册项里的 `protocol` 指向对应协议驱动即可。
 
 ### codex
 
@@ -99,39 +190,62 @@ model = "deepseek-v4.1-flash"
 
 [model_providers.mix-llm-proxy]
 name = "mix-llm-proxy"
-base_url = "http://127.0.0.1:15722/v1"
+base_url = "http://127.0.0.1:15722/codex/default/v1"
 wire_api = "responses"
 requires_openai_auth = false
 experimental_bearer_token = "PROXY_MANAGED"
 ```
 
-或直接在 TUI 的 Agent 页选中 codex 后按应用键，自动写入并备份原文件。
+或直接在 TUI 的 Harness 页选择 `codex/default` 后按 Space 切到「接管」，自动写入并备份原文件。
 
 ### dsh
 
-TUI 的 Agent 页应用 dsh 会写三处：profile 的 `cordis.patch.yml`（route 指向本服务）、`~/.dsh/.credentials.yaml`（`MIX_LLM_PROXY_API_KEY`）、`~/.dsh-tui/model.json`（provider/model）。三者缺一，dsh 会继续走旧路由，所以一起写。
+TUI 的 Harness 页开启 dsh 接管会写三处：profile 的 `cordis.patch.yml`（route 指向 `/dsh/<配置名>/v1`）、`~/.dsh/.credentials.yaml`（`MIX_LLM_PROXY_API_KEY`）、`~/.dsh-tui/model.json`（provider/model）。三者缺一，dsh 会继续走旧路由，所以一起写。
 
 ### claude
 
-TUI 的 Agent 页应用 claude 只改 `~/.claude/settings.json` 的 `env` 块：`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN` 和 `ANTHROPIC_DEFAULT_{SONNET,OPUS,FABLE,HAIKU}_MODEL`。其它键原样保留，写入前备份，还原时恢复原文件。
+TUI 的 Harness 页开启 claude 接管只改 `~/.claude/settings.json` 的 `env` 块：`ANTHROPIC_BASE_URL=http://127.0.0.1:15722/claude/<配置名>`、`ANTHROPIC_AUTH_TOKEN` 和 `ANTHROPIC_DEFAULT_{SONNET,OPUS,FABLE,HAIKU}_MODEL`。其它键原样保留，写入前备份，还原时恢复原文件。
 
 注意：**正在运行的 Claude Code 不会重读配置**，新配置对下次启动的 Claude 生效。本工具自身绝不读写运行中 Claude 的会话。
 
 ### opencode
 
-TUI 的 Agent 页应用 opencode 会在 `~/.config/opencode/opencode.json`（或 `$OPENCODE_CONFIG_DIR` 指向的目录）加一个 `mix-llm-proxy` provider（`@ai-sdk/openai-compatible`，baseURL 指向本服务），并把默认 `model` 设为 `mix-llm-proxy/<映射模型>`。你自己的 provider 保持不动。
+TUI 的 Harness 页开启 opencode 接管会在 `~/.config/opencode/opencode.json`（或 `$OPENCODE_CONFIG_DIR` 指向的目录）加一个 `mix-llm-proxy` provider（`@ai-sdk/openai-compatible`，baseURL 指向 `/opencode/<配置名>/v1`），并把默认 `model` 设为 `mix-llm-proxy/<映射模型>`。你自己的 provider 保持不动。
+
+### OpenClaw
+
+接管会修改 `~/.openclaw/openclaw.json`（或 `$OPENCLAW_CONFIG_PATH` / `$OPENCLAW_STATE_DIR`），在 `models.providers.mix-llm-proxy` 写入 OpenAI Chat 兼容 provider，并把 `agents.defaults.model.primary` 指向当前配置的默认映射模型。其他 provider 和渠道配置保持不变。
+
+### Pi
+
+接管会修改 `$PI_CODING_AGENT_DIR/models.json`（默认 `~/.pi/agent/models.json`），只追加 `providers.mix-llm-proxy`。Pi 自己持有默认 provider/model 选择，因此这里不覆盖它的全局默认值。
+
+### Hermes
+
+接管会修改 `$HERMES_HOME/config.yaml`（默认 `~/.hermes/config.yaml`），在 `custom_providers` 中维护 `mix-llm-proxy`，并设置 `model.provider` / `model.default`。其他 provider、记忆和插件配置保留。
+
+### 用量接口
+
+- **Command Code**：通过 `GET /alpha/whoami?limits=1`、`/alpha/billing/credits`、`/alpha/billing/subscriptions` 和 `/alpha/usage/summary` 读取 5 小时、周、月三档额度，并显示已用百分比、美元额度与重置倒计时。Command Code 对 User-Agent 敏感，请求会带 `mix-llm-proxy/<version>`。
+- **OpenCode Go**：通过 `GET https://opencode.ai/zen/go/v1/usage` 读取 `rolling`、`weekly`、`monthly` 三档百分比和重置时间。
+- **r4**：cc-switch 没有对应 usage script；实测 `/usage`、`/v1/usage`、billing 和常见 NewAPI 用量路径均为 404，目前显示“无用量接口”。
+- **opendesign**：cc-switch 的 NewAPI usage script 已禁用，且 `/api/user/self` 当前返回 404；没有可用且稳定的额度接口。
 
 ## 故障转移语义
 
-1. 目标链按配置顺序尝试；熔断中的供应商跳过。
+1. 先按入站协议过滤映射模型链路，只在支持该协议的供应商模型间转移，再按配置顺序尝试；熔断中的供应商跳过。
 2. 传输错误/连接超时/首字节超时 → 下一目标。
 3. 状态码在 `[failover].status` 内 → 下一目标；401/403 视 `transfer_on_401_403`。
-4. 其它 4xx（请求本身的问题）→ 原样返回给客户端，不转移。
+4. 其它 4xx（请求本身的问题）默认原样返回，不转移；配置了 `response_script` 时脚本命中可触发转移（例如 `status == 400 && error_message.contains("...")`）。
 5. 非流式 200 但内容命中脚本 → 丢弃并换下一目标。
 6. 流式在首个内容事件之前出错 → 换下一目标；之后只透传。
 7. 全链失败 → 503，body 列出每个供应商的最后错误。
 
-脚本可用的只读变量：`status`、`error_message`、`body`、`headers`、`provider`、`model`、`attempt`、`first_token_ms`，返回 `true` 表示转移。脚本编译在加载期完成，运行时限制 10ms / 10 万条指令；脚本报错按「不转移」处理并记日志。
+映射模型支持两层 Rhai 拦截：`request_script` 在请求发出前执行（`status == 0`、`body` 是出站请求 JSON），返回 `true` 跳过当前目标；`response_script` 在响应后执行，返回 `true` 触发故障转移。旧的 `failover_script` 会自动迁移为 `response_script`。
+
+脚本可用的只读变量：`status`、`error_message`、`body`、`headers`、`provider`、`model`、`attempt`、`first_token_ms`。配置了 `request_script` 时额外提供解析后的请求 JSON 变量 `request`，可按字段访问（如 `request["max_tokens"] == 8000`、`request["metadata"]["user"] == "vip"`、`request["messages"][0]["role"] == "user"`）；未配置请求脚本时不做 JSON 解析/转换。脚本编译在加载期完成，运行时限制 10ms / 10 万条指令；脚本报错按「不转移」处理。
+
+故障转移链中的每个目标都有 `log_io_on_failure`，默认关闭。开启后只有该目标失败时才记录请求 JSON 与响应原文，日志详情中显示“请求参数/响应参数”；成功请求不会保存这些内容。
 
 ## 测试
 
@@ -141,7 +255,7 @@ bash scripts/e2e-codex.sh success   # codex 端到端（临时 CODEX_HOME）
 bash scripts/e2e-codex.sh failover
 bash scripts/e2e-codex.sh all-fail
 bash scripts/e2e-claude.sh          # claude 端到端（临时 CLAUDE_CONFIG_DIR，不碰真实配置）
-bash scripts/e2e-opencode.sh        # opencode 端到端（临时 OPENCODE_CONFIG_DIR）
+bash scripts/e2e-opencode.sh        # 命名空间 models + opencode models + 实际请求
 bash scripts/e2e-dsh.sh             # dsh 端到端（临时 DSH_HOME）
 ```
 

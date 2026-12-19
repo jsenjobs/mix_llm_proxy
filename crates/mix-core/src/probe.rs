@@ -10,7 +10,7 @@ use crate::protocol::Protocol;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
     pub display_name: Option<String>,
@@ -19,7 +19,7 @@ pub struct ModelInfo {
     pub protocols: Option<BTreeSet<Protocol>>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProbeReport {
     pub protocols: BTreeSet<Protocol>,
     pub models: Vec<ModelInfo>,
@@ -29,12 +29,74 @@ pub struct ProbeReport {
 }
 
 /// A provider's own usage/limits reading, normalized.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageReport {
     /// One line per window the provider reports (e.g. "rolling 0% (resets …)").
     pub lines: Vec<String>,
     /// When the provider says the earliest window resets (unix ms).
     pub resets_at_ms: Option<i64>,
+    /// Structured coding-plan windows (5h / weekly / monthly) when known.
+    #[serde(default)]
+    pub tiers: Vec<UsageTier>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageTier {
+    pub label: String,
+    pub used_percent: Option<f64>,
+    pub remaining_percent: Option<f64>,
+    pub resets_at_ms: Option<i64>,
+    pub used: Option<f64>,
+    pub total: Option<f64>,
+    pub unit: Option<String>,
+}
+
+impl UsageReport {
+    pub fn summary(&self) -> String {
+        if self.tiers.is_empty() {
+            return self.lines.join(" · ");
+        }
+        self.tiers
+            .iter()
+            .map(|tier| {
+                let mut text = tier.label.clone();
+                if let Some(percent) = tier.used_percent {
+                    text.push_str(&format!(" 已用 {percent:.0}%"));
+                }
+                if let (Some(used), Some(total)) = (tier.used, tier.total) {
+                    text.push_str(&format!(
+                        " ({}{:.2}/{}{:.2})",
+                        tier.unit.as_deref().unwrap_or(""),
+                        used,
+                        tier.unit.as_deref().unwrap_or(""),
+                        total
+                    ));
+                }
+                if let Some(reset) = tier.resets_at_ms {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|time| time.as_millis() as i64)
+                        .unwrap_or(0);
+                    if reset > now {
+                        text.push_str(&format!(" · {}", reset_countdown(reset - now)));
+                    }
+                }
+                text
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+fn reset_countdown(remaining_ms: i64) -> String {
+    let minutes = remaining_ms / 60_000;
+    if minutes < 60 {
+        format!("{}分钟后重置", minutes.max(1))
+    } else if minutes < 24 * 60 {
+        format!("{}小时后重置", minutes / 60)
+    } else {
+        format!("{}天后重置", minutes / (24 * 60))
+    }
 }
 
 /// Paths providers are known to expose usage on; first answer wins.
@@ -42,8 +104,15 @@ const USAGE_PATHS: &[&str] = &["/usage", "/v1/usage", "/limits"];
 
 /// Probe a provider's usage endpoint, if it has one.
 pub async fn probe_usage(p: &Provider, client: &reqwest::Client) -> Option<UsageReport> {
+    let base = provider_base(p, Protocol::Chat);
+    if let Some(report) = probe_command_code_usage(p, client, base).await {
+        return Some(report);
+    }
+    if let Some(report) = probe_opencode_go_usage(p, client, base).await {
+        return Some(report);
+    }
     for path in USAGE_PATHS {
-        let url = format!("{}{path}", provider_base(p, Protocol::Chat));
+        let url = format!("{base}{path}");
         let mut request = client.get(&url).timeout(PROBE_TIMEOUT);
         for (name, value) in auth_headers(p, Protocol::Messages) {
             request = request.header(name, value);
@@ -65,6 +134,237 @@ pub async fn probe_usage(p: &Provider, client: &reqwest::Client) -> Option<Usage
         }
     }
     None
+}
+
+async fn probe_opencode_go_usage(
+    p: &Provider,
+    client: &reqwest::Client,
+    base: &str,
+) -> Option<UsageReport> {
+    if !base.contains("opencode.ai/zen/go") && !base.contains("opencode.ai/inference/go") {
+        return None;
+    }
+    let response = client
+        .get("https://opencode.ai/zen/go/v1/usage")
+        .timeout(PROBE_TIMEOUT)
+        .header("authorization", format!("Bearer {}", p.api_key))
+        .header("accept", "application/json")
+        .header("user-agent", user_agent())
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body = response.json::<serde_json::Value>().await.ok()?;
+    parse_opencode_go_usage(&body)
+}
+
+fn parse_opencode_go_usage(body: &serde_json::Value) -> Option<UsageReport> {
+    let usage = body.get("usage")?;
+    let mut tiers = Vec::new();
+    for (key, label) in [
+        ("rolling", "5小时"),
+        ("weekly", "本周"),
+        ("monthly", "本月"),
+    ] {
+        let Some(window) = usage.get(key) else {
+            continue;
+        };
+        let Some(percent) = numeric(window.get("percent")) else {
+            continue;
+        };
+        let reset = window.get("resetsAt").and_then(extract_reset);
+        tiers.push(UsageTier {
+            label: label.into(),
+            used_percent: Some(percent),
+            remaining_percent: Some((100.0 - percent).max(0.0)),
+            resets_at_ms: reset,
+            used: None,
+            total: None,
+            unit: None,
+        });
+    }
+    usage_report_from_tiers(tiers)
+}
+
+async fn probe_command_code_usage(
+    p: &Provider,
+    client: &reqwest::Client,
+    base: &str,
+) -> Option<UsageReport> {
+    if !base.contains("api.commandcode.ai/provider") {
+        return None;
+    }
+    const ROOT: &str = "https://api.commandcode.ai";
+    let whoami = command_code_get(
+        client,
+        ROOT,
+        "/alpha/whoami",
+        &[("limits", "1")],
+        &p.api_key,
+    )
+    .await
+    .ok()?;
+    let org = whoami
+        .get("org")
+        .and_then(|org| org.get("id"))
+        .and_then(|id| id.as_str());
+    let org_params: Vec<(&str, &str)> = org.map(|org| vec![("orgId", org)]).unwrap_or_default();
+    let credits = command_code_get(
+        client,
+        ROOT,
+        "/alpha/billing/credits",
+        &org_params,
+        &p.api_key,
+    )
+    .await
+    .ok()?;
+    let subscription = command_code_get(
+        client,
+        ROOT,
+        "/alpha/billing/subscriptions",
+        &org_params,
+        &p.api_key,
+    )
+    .await
+    .ok();
+    let period_start = subscription
+        .as_ref()
+        .and_then(|body| body.pointer("/data/currentPeriodStart"))
+        .and_then(|value| value.as_str());
+    let mut summary_params: Vec<(&str, &str)> = Vec::new();
+    if let Some(start) = period_start {
+        summary_params.push(("since", start));
+    }
+    if let Some(org) = org {
+        summary_params.push(("orgId", org));
+    }
+    let summary = command_code_get(
+        client,
+        ROOT,
+        "/alpha/usage/summary",
+        &summary_params,
+        &p.api_key,
+    )
+    .await
+    .ok()?;
+
+    parse_command_code_usage(&credits, subscription.as_ref(), &summary)
+}
+
+fn parse_command_code_usage(
+    credits_response: &serde_json::Value,
+    subscription: Option<&serde_json::Value>,
+    summary: &serde_json::Value,
+) -> Option<UsageReport> {
+    let mut tiers = Vec::new();
+    if let Some(limits) = credits_response.get("windowLimits")
+        && limits
+            .get("limited")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    {
+        for (key, label) in [("fiveHour", "5小时"), ("weekly", "本周")] {
+            let Some(window) = limits.get(key) else {
+                continue;
+            };
+            let (Some(used), Some(cap)) = (numeric(window.get("used")), numeric(window.get("cap")))
+            else {
+                continue;
+            };
+            if cap <= 0.0 {
+                continue;
+            }
+            let percent = used / cap * 100.0;
+            tiers.push(UsageTier {
+                label: label.into(),
+                used_percent: Some(percent),
+                remaining_percent: Some((100.0 - percent).max(0.0)),
+                resets_at_ms: window.get("resetAt").and_then(extract_reset),
+                used: Some(used),
+                total: Some(cap),
+                unit: Some("$".into()),
+            });
+        }
+    }
+    let credits = credits_response.get("credits")?;
+    let remaining = ["monthlyCredits", "purchasedCredits", "freeCredits"]
+        .iter()
+        .filter_map(|key| numeric(credits.get(*key)))
+        .map(|value| value.max(0.0))
+        .sum::<f64>();
+    let spent = numeric(summary.get("totalCost"))?.max(0.0);
+    let total = spent + remaining;
+    let percent = if total > 0.0 {
+        spent / total * 100.0
+    } else {
+        100.0
+    };
+    tiers.push(UsageTier {
+        label: "本月".into(),
+        used_percent: Some(percent),
+        remaining_percent: Some((100.0 - percent).max(0.0)),
+        resets_at_ms: subscription
+            .and_then(|body| body.pointer("/data/currentPeriodEnd"))
+            .and_then(extract_reset),
+        used: Some(spent),
+        total: Some(total),
+        unit: Some("$".into()),
+    });
+    usage_report_from_tiers(tiers)
+}
+
+async fn command_code_get(
+    client: &reqwest::Client,
+    root: &str,
+    path: &str,
+    params: &[(&str, &str)],
+    api_key: &str,
+) -> Result<serde_json::Value, reqwest::Error> {
+    client
+        .get(format!("{root}{path}"))
+        .query(params)
+        .timeout(PROBE_TIMEOUT)
+        .header("authorization", format!("Bearer {api_key}"))
+        .header("accept", "application/json")
+        .header("user-agent", user_agent())
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<serde_json::Value>()
+        .await
+}
+
+fn usage_report_from_tiers(tiers: Vec<UsageTier>) -> Option<UsageReport> {
+    if tiers.is_empty() {
+        return None;
+    }
+    let resets_at_ms = tiers.iter().filter_map(|tier| tier.resets_at_ms).min();
+    Some(UsageReport {
+        lines: Vec::new(),
+        resets_at_ms,
+        tiers,
+    })
+}
+
+fn numeric(value: Option<&serde_json::Value>) -> Option<f64> {
+    match value? {
+        serde_json::Value::Number(value) => value.as_f64(),
+        serde_json::Value::String(value) => value.parse().ok(),
+        _ => None,
+    }
+}
+
+fn extract_reset(value: &serde_json::Value) -> Option<i64> {
+    if let Some(ms) = value.as_i64() {
+        return (ms > 0).then_some(if ms < 10_000_000_000 { ms * 1000 } else { ms });
+    }
+    value.as_str().and_then(parse_iso_ms)
+}
+
+fn user_agent() -> String {
+    format!("mix-llm-proxy/{}", env!("CARGO_PKG_VERSION"))
 }
 
 /// Turn a provider's usage JSON into display lines. Understands the
@@ -107,6 +407,7 @@ fn normalize_usage(json: &serde_json::Value) -> Option<UsageReport> {
     Some(UsageReport {
         lines,
         resets_at_ms,
+        tiers: Vec::new(),
     })
 }
 
@@ -139,7 +440,7 @@ fn parse_iso_ms(text: &str) -> Option<i64> {
 }
 
 /// A reusable, disposable cache of probe reports (stored in the database).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProbeCache(pub BTreeMap<String, ProbeReport>);
 
 impl ProbeCache {
@@ -157,11 +458,7 @@ impl ProbeCache {
     }
 
     /// Write one provider's report (called after each successful probe).
-    pub fn store(
-        &self,
-        connection: &rusqlite::Connection,
-        provider: &str,
-    ) {
+    pub fn store(&self, connection: &rusqlite::Connection, provider: &str) {
         if let Some(report) = self.0.get(provider)
             && let Ok(text) = serde_json::to_string(report)
         {
@@ -205,6 +502,9 @@ pub fn auth_headers(p: &Provider, protocol: Protocol) -> Vec<(&'static str, Stri
             ("x-api-key", p.api_key.clone()),
             ("anthropic-version", "2023-06-01".to_string()),
         ],
+        crate::protocol::AuthStyle::XGoogApiKey => {
+            vec![("x-goog-api-key", p.api_key.clone())]
+        }
     }
 }
 
@@ -229,14 +529,22 @@ pub async fn probe_provider(p: &Provider, client: &reqwest::Client) -> ProbeRepo
         }
     }
     match fetch_models(p, client).await {
-        Ok(models) => report.models = models,
+        Ok((models, gemini_shape)) => {
+            report.models = models;
+            if gemini_shape {
+                report.protocols.insert(Protocol::Gemini);
+            }
+        }
         Err(error) => report.models_error = Some(error),
     }
     report.usage = probe_usage(p, client).await;
     report
 }
 
-async fn fetch_models(p: &Provider, client: &reqwest::Client) -> Result<Vec<ModelInfo>, String> {
+async fn fetch_models(
+    p: &Provider,
+    client: &reqwest::Client,
+) -> Result<(Vec<ModelInfo>, bool), String> {
     let protocol = Protocol::Chat;
     let url = format!("{}/models", provider_base(p, protocol));
     let mut request = client.get(&url).timeout(PROBE_TIMEOUT);
@@ -246,49 +554,124 @@ async fn fetch_models(p: &Provider, client: &reqwest::Client) -> Result<Vec<Mode
     for (name, value) in auth_headers(p, protocol) {
         request = request.header(name, value);
     }
+    for (name, value) in auth_headers(p, Protocol::Gemini) {
+        request = request.header(name, value);
+    }
     let response = request.send().await.map_err(|e| e.to_string())?;
     if !response.status().is_success() {
         return Err(format!("models endpoint returned {}", response.status()));
     }
     let body: serde_json::Value = response.json().await.map_err(|e| e.to_string())?;
-    let items = body
-        .get("data")
-        .and_then(|d| d.as_array())
-        .ok_or_else(|| "models response has no data array".to_string())?;
-    Ok(items
-        .iter()
-        .filter_map(|item| {
-            let id = item.get("id")?.as_str()?.to_string();
-            let display_name = item
-                .get("display_name")
-                .or_else(|| item.get("name"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let context_window = item
-                .get("context_window")
-                .or_else(|| item.get("context_length"))
-                .and_then(|v| v.as_u64());
-            let protocols = item
-                .get("supported_endpoints")
-                .and_then(|v| v.as_array())
-                .map(|endpoints| {
-                    endpoints
-                        .iter()
-                        .filter_map(|e| e.as_str())
-                        .filter_map(|e| match e {
-                            "/messages" => Some(Protocol::Messages),
-                            "/responses" => Some(Protocol::Responses),
-                            "/chat/completions" => Some(Protocol::Chat),
-                            _ => None,
-                        })
-                        .collect::<BTreeSet<_>>()
-                });
-            Some(ModelInfo {
-                id,
-                display_name,
-                context_window,
-                protocols,
+    if let Some(items) = body.get("data").and_then(|d| d.as_array()) {
+        let models = items
+            .iter()
+            .filter_map(|item| {
+                let id = item.get("id")?.as_str()?.to_string();
+                let display_name = item
+                    .get("display_name")
+                    .or_else(|| item.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let context_window = item
+                    .get("context_window")
+                    .or_else(|| item.get("context_length"))
+                    .and_then(|v| v.as_u64());
+                let protocols = item
+                    .get("supported_endpoints")
+                    .and_then(|v| v.as_array())
+                    .map(|endpoints| {
+                        endpoints
+                            .iter()
+                            .filter_map(|e| e.as_str())
+                            .filter_map(|e| match e {
+                                "/messages" => Some(Protocol::Messages),
+                                "/responses" => Some(Protocol::Responses),
+                                "/chat/completions" => Some(Protocol::Chat),
+                                _ => None,
+                            })
+                            .collect::<BTreeSet<_>>()
+                    });
+                Some(ModelInfo {
+                    id,
+                    display_name,
+                    context_window,
+                    protocols,
+                })
             })
-        })
-        .collect())
+            .collect();
+        return Ok((models, false));
+    }
+    if let Some(items) = body.get("models").and_then(|d| d.as_array()) {
+        let models = items
+            .iter()
+            .filter_map(|item| {
+                let id = item
+                    .get("name")
+                    .and_then(|v| v.as_str())?
+                    .strip_prefix("models/")
+                    .unwrap_or_else(|| item.get("name").and_then(|v| v.as_str()).unwrap_or(""));
+                if id.is_empty() {
+                    return None;
+                }
+                Some(ModelInfo {
+                    id: id.to_string(),
+                    display_name: item
+                        .get("displayName")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    context_window: item.get("inputTokenLimit").and_then(|v| v.as_u64()),
+                    protocols: Some([Protocol::Gemini].into()),
+                })
+            })
+            .collect();
+        return Ok((models, true));
+    }
+    Err("models response has neither data nor models array".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_opencode_three_windows() {
+        let body = serde_json::json!({
+            "usage": {
+                "rolling": {"status": "ok", "percent": 12, "resetsAt": "2026-12-13T22:24:06.488Z"},
+                "weekly": {"status": "ok", "percent": 34, "resetsAt": "2026-12-14T00:00:00.000Z"},
+                "monthly": {"status": "rate-limited", "percent": 100, "resetsAt": "2026-12-14T03:02:08.000Z"}
+            }
+        });
+        let report = parse_opencode_go_usage(&body).unwrap();
+        assert_eq!(report.tiers.len(), 3);
+        assert_eq!(report.tiers[0].label, "5小时");
+        assert_eq!(report.tiers[0].used_percent, Some(12.0));
+        assert_eq!(report.tiers[1].used_percent, Some(34.0));
+        assert_eq!(report.tiers[2].used_percent, Some(100.0));
+        assert!(report.summary().contains("本月 已用 100%"));
+    }
+
+    #[test]
+    fn parses_command_code_five_hour_weekly_and_monthly() {
+        let credits = serde_json::json!({
+            "credits": {"monthlyCredits": 2.0, "purchasedCredits": 1.0, "freeCredits": 0.0},
+            "windowLimits": {
+                "limited": true,
+                "fiveHour": {"used": 1.0, "cap": 10.0, "resetAt": 1797194386650_i64},
+                "weekly": {"used": 4.0, "cap": 20.0, "resetAt": 1797750052915_i64}
+            }
+        });
+        let subscription = serde_json::json!({
+            "data": {"currentPeriodEnd": "2026-12-22T05:49:19.000Z"}
+        });
+        let summary = serde_json::json!({"totalCost": 7.0});
+        let report = parse_command_code_usage(&credits, Some(&subscription), &summary).unwrap();
+        assert_eq!(report.tiers.len(), 3);
+        assert_eq!(report.tiers[0].label, "5小时");
+        assert_eq!(report.tiers[0].used_percent, Some(10.0));
+        assert_eq!(report.tiers[1].used_percent, Some(20.0));
+        assert_eq!(report.tiers[2].used_percent, Some(70.0));
+        assert_eq!(report.tiers[2].used, Some(7.0));
+        assert_eq!(report.tiers[2].total, Some(10.0));
+    }
 }

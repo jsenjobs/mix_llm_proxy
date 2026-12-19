@@ -7,9 +7,23 @@ use mix_core::probe::auth_headers;
 use mix_core::protocol::Protocol;
 
 /// Headers that describe the inbound connection, not the request.
-const DROP: &[&str] = &["host", "content-length", "authorization", "x-api-key", "connection", "transfer-encoding", "accept-encoding"];
+const DROP: &[&str] = &[
+    "host",
+    "content-length",
+    "authorization",
+    "x-api-key",
+    "x-goog-api-key",
+    "connection",
+    "transfer-encoding",
+    "accept-encoding",
+];
 
-pub fn outbound_headers(provider: &Provider, protocol: Protocol, inbound: &HeaderMap, accept_encoding: &str) -> HeaderMap {
+pub fn outbound_headers(
+    provider: &Provider,
+    protocol: Protocol,
+    inbound: &HeaderMap,
+    accept_encoding: &str,
+) -> HeaderMap {
     let mut out = HeaderMap::new();
     for (name, value) in inbound {
         let name_str = name.as_str();
@@ -27,7 +41,10 @@ pub fn outbound_headers(provider: &Provider, protocol: Protocol, inbound: &Heade
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
         .unwrap_or_else(|| "mix-llm-proxy".to_string());
-    if let Ok(value) = HeaderValue::from_str(&format!("{user_agent} mix-llm-proxy/{}", env!("CARGO_PKG_VERSION"))) {
+    if let Ok(value) = HeaderValue::from_str(&format!(
+        "{user_agent} mix-llm-proxy/{}",
+        env!("CARGO_PKG_VERSION")
+    )) {
         out.insert("user-agent", value);
     } else {
         out.remove("user-agent");
@@ -68,6 +85,12 @@ mod tests {
         // The inbound credential is replaced with the provider's.
         assert_eq!(out.get("x-api-key").unwrap(), "sk-up");
         assert!(out.get("authorization").is_none());
-        assert!(out.get("user-agent").unwrap().to_str().unwrap().starts_with("codex/1.0 mix-llm-proxy/"));
+        assert!(
+            out.get("user-agent")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("codex/1.0 mix-llm-proxy/")
+        );
     }
 }

@@ -1,6 +1,6 @@
 //! Configuration: the single source of truth, validated and hot-reloaded.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use crate::protocol::Protocol;
 /// Shared, atomically swapped configuration.
 pub type SharedConfig = Arc<ArcSwap<Config>>;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub server: ServerConfig,
@@ -23,20 +23,6 @@ pub struct Config {
     pub agents: AgentsConfig,
     pub keys: KeysConfig,
     pub ui: UiConfig,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            server: ServerConfig::default(),
-            providers: BTreeMap::new(),
-            failover: FailoverConfig::default(),
-            mapped_models: BTreeMap::new(),
-            agents: AgentsConfig::default(),
-            keys: KeysConfig::default(),
-            ui: UiConfig::default(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -67,7 +53,7 @@ impl Default for ServerConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Provider {
     pub base_url: String,
@@ -76,54 +62,134 @@ pub struct Provider {
     pub base_url_overrides: BTreeMap<String, String>,
     pub auth_header: Option<String>,
     pub inject_stream_usage: Option<bool>,
+    /// Endpoint families the provider itself accepted during probing.
+    pub protocols: BTreeSet<Protocol>,
+    /// Models advertised by `GET /models`, with per-model protocol overrides.
+    pub models: Vec<ProviderModel>,
 }
 
-impl Default for Provider {
-    fn default() -> Self {
-        Self {
-            base_url: String::new(),
-            api_key: String::new(),
-            base_url_overrides: BTreeMap::new(),
-            auth_header: None,
-            inject_stream_usage: None,
+impl Provider {
+    pub fn protocols_for_model(&self, model: &str) -> BTreeSet<Protocol> {
+        self.models
+            .iter()
+            .find(|candidate| candidate.id == model)
+            .and_then(|candidate| candidate.protocols.clone())
+            .filter(|protocols| !protocols.is_empty())
+            .unwrap_or_else(|| self.protocols.clone())
+    }
+
+    pub fn supports_model_protocol(&self, model: &str, protocol: Protocol) -> bool {
+        let supported = self.protocols_for_model(model);
+        // An unprobed provider is still usable: existing configuration keeps
+        // working, while a probe narrows it to the protocols it advertised.
+        supported.is_empty() || supported.contains(&protocol)
+    }
+}
+
+/// One model advertised by a provider. Protocol support belongs to this
+/// provider-side model, never to an external mapped model.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderModel {
+    pub id: String,
+    pub display_name: Option<String>,
+    pub context_window: Option<u64>,
+    /// `None` means "use the provider's endpoint capabilities".
+    pub protocols: Option<BTreeSet<Protocol>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct MappedModel {
+    pub context_window: Option<u64>,
+    /// One ordered failover list. A request filters this list to targets whose
+    /// provider-side model supports the inbound protocol, keeping this order.
+    pub targets: Vec<Target>,
+    /// Runs before an upstream request; returning true skips this target.
+    pub request_script: Option<String>,
+    /// Runs after an upstream response; returning true fails over.
+    pub response_script: Option<String>,
+}
+
+impl MappedModel {
+    /// The protocols this external model can expose, derived from its targets.
+    pub fn protocols(&self, config: &Config) -> BTreeSet<Protocol> {
+        let mut protocols = BTreeSet::new();
+        for target in &self.targets {
+            if let Some(provider) = config.providers.get(&target.provider) {
+                protocols.extend(provider.protocols_for_model(&target.model));
+            }
         }
+        protocols
+    }
+
+    pub fn targets_for_protocol<'a>(
+        &'a self,
+        config: &'a Config,
+        protocol: Protocol,
+    ) -> impl Iterator<Item = &'a Target> + 'a {
+        self.targets.iter().filter(move |target| {
+            config
+                .providers
+                .get(&target.provider)
+                .is_some_and(|provider| provider.supports_model_protocol(&target.model, protocol))
+        })
+    }
+
+    pub fn supports_protocol(&self, config: &Config, protocol: Protocol) -> bool {
+        self.targets_for_protocol(config, protocol).next().is_some()
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct MappedModelWire {
+    context_window: Option<u64>,
+    targets: Vec<Target>,
+    failover_script: Option<String>,
+    request_script: Option<String>,
+    response_script: Option<String>,
+    // Read-only compatibility with the original per-protocol configuration.
+    messages: Vec<Target>,
+    responses: Vec<Target>,
+    chat: Vec<Target>,
+}
+
+impl<'de> Deserialize<'de> for MappedModel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = MappedModelWire::deserialize(deserializer)?;
+        let mut targets = Vec::new();
+        let mut seen = BTreeSet::new();
+        for target in wire
+            .targets
+            .into_iter()
+            .chain(wire.messages)
+            .chain(wire.responses)
+            .chain(wire.chat)
+        {
+            let key = (target.provider.clone(), target.model.clone());
+            if seen.insert(key) {
+                targets.push(target);
+            }
+        }
+        Ok(Self {
+            context_window: wire.context_window,
+            targets,
+            request_script: wire.request_script,
+            response_script: wire.response_script.or(wire.failover_script),
+        })
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct MappedModel {
-    pub display_name: Option<String>,
-    pub context_window: Option<u64>,
-    pub messages: Vec<Target>,
-    pub responses: Vec<Target>,
-    pub chat: Vec<Target>,
-    pub failover_script: Option<String>,
-}
-
-impl MappedModel {
-    /// The ordered target chain for `protocol` (empty when not exposed there).
-    pub fn chain(&self, protocol: Protocol) -> &[Target] {
-        match protocol {
-            Protocol::Messages => &self.messages,
-            Protocol::Responses => &self.responses,
-            Protocol::Chat => &self.chat,
-        }
-    }
-
-    pub fn chain_mut(&mut self, protocol: Protocol) -> &mut Vec<Target> {
-        match protocol {
-            Protocol::Messages => &mut self.messages,
-            Protocol::Responses => &mut self.responses,
-            Protocol::Chat => &mut self.chat,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Target {
     pub provider: String,
     pub model: String,
+    /// Store detailed request/response payloads only when this target fails.
+    pub log_io_on_failure: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -137,7 +203,10 @@ pub struct FailoverConfig {
     pub circuit_window_secs: u64,
     pub circuit_cooldown_secs: u64,
     pub max_attempts: usize,
+    /// Legacy/default response intercept script.
     pub default_script: Option<String>,
+    /// Default request intercept script.
+    pub default_request_script: Option<String>,
 }
 
 impl Default for FailoverConfig {
@@ -152,40 +221,83 @@ impl Default for FailoverConfig {
             circuit_cooldown_secs: 60,
             max_attempts: 0,
             default_script: None,
+            default_request_script: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AgentsConfig {
+    pub harnesses: BTreeMap<String, HarnessConfigs>,
+}
+
+impl AgentsConfig {
+    pub fn get(&self, harness: &str) -> Option<&HarnessConfigs> {
+        self.harnesses.get(harness)
+    }
+
+    pub fn get_mut(&mut self, harness: &str) -> Option<&mut HarnessConfigs> {
+        self.harnesses.get_mut(harness)
+    }
+
+    pub fn get_or_insert_mut(&mut self, harness: &str) -> &mut HarnessConfigs {
+        self.harnesses.entry(harness.to_string()).or_default()
+    }
+
+    pub fn set(&mut self, harness: &str, configs: HarnessConfigs) {
+        self.harnesses.insert(harness.to_string(), configs);
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &HarnessConfigs)> {
+        self.harnesses
+            .iter()
+            .map(|(key, configs)| (key.as_str(), configs))
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&str, &mut HarnessConfigs)> {
+        self.harnesses
+            .iter_mut()
+            .map(|(key, configs)| (key.as_str(), configs))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HarnessStatus {
+    #[default]
+    Off,
+    /// The namespaced HTTP route is live, but no harness config is written.
+    Http,
+    /// HTTP route is live and this profile overwrites the harness default.
+    Takeover,
+}
+
+impl HarnessStatus {
+    pub fn is_http(self) -> bool {
+        !matches!(self, HarnessStatus::Off)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HarnessStatus::Off => "关闭",
+            HarnessStatus::Http => "仅 HTTP",
+            HarnessStatus::Takeover => "接管",
         }
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct AgentsConfig {
-    pub codex: AgentConfig,
-    pub dsh: AgentConfig,
-    pub claude: AgentConfig,
-    pub opencode: AgentConfig,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct AgentConfig {
-    pub enabled: bool,
+    pub name: String,
+    pub status: HarnessStatus,
     pub mapped_models: Vec<String>,
-    /// Logical role → exposed model id. codex: `default`; dsh: `default`;
-    /// opencode: `default`; claude: `sonnet`/`opus`/`fable`/`haiku`.
+    /// Logical role → exposed model id. Most harnesses use `default`;
+    /// Claude additionally uses `sonnet`/`opus`/`fable`/`haiku`.
     pub roles: BTreeMap<String, String>,
     /// dsh profiles the takeover writes (default `["tui"]`).
     pub profiles: Vec<String>,
-}
-
-impl Default for AgentConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            mapped_models: Vec::new(),
-            roles: BTreeMap::new(),
-            profiles: Vec::new(),
-        }
-    }
 }
 
 impl AgentConfig {
@@ -196,6 +308,83 @@ impl AgentConfig {
         } else {
             self.profiles.clone()
         }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct HarnessConfigs {
+    pub configs: Vec<AgentConfig>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct HarnessConfigsWire {
+    configs: Vec<AgentConfig>,
+    enabled: bool,
+    mapped_models: Vec<String>,
+    roles: BTreeMap<String, String>,
+    profiles: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for HarnessConfigs {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = HarnessConfigsWire::deserialize(deserializer)?;
+        if !wire.configs.is_empty() {
+            return Ok(Self {
+                configs: wire.configs,
+            });
+        }
+        // Legacy single-profile form: enabled meant takeover.
+        if wire.enabled
+            || !wire.mapped_models.is_empty()
+            || !wire.roles.is_empty()
+            || !wire.profiles.is_empty()
+        {
+            Ok(Self {
+                configs: vec![AgentConfig {
+                    name: "default".into(),
+                    status: if wire.enabled {
+                        HarnessStatus::Takeover
+                    } else {
+                        HarnessStatus::Off
+                    },
+                    mapped_models: wire.mapped_models,
+                    roles: wire.roles,
+                    profiles: wire.profiles,
+                }],
+            })
+        } else {
+            Ok(Self::default())
+        }
+    }
+}
+
+impl HarnessConfigs {
+    pub fn get(&self, name: &str) -> Option<&AgentConfig> {
+        self.configs.iter().find(|config| config.name == name)
+    }
+
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut AgentConfig> {
+        self.configs.iter_mut().find(|config| config.name == name)
+    }
+
+    pub fn takeover(&self) -> Option<&AgentConfig> {
+        self.configs
+            .iter()
+            .find(|config| config.status == HarnessStatus::Takeover)
+    }
+
+    pub fn takeover_mut(&mut self) -> Option<&mut AgentConfig> {
+        self.configs
+            .iter_mut()
+            .find(|config| config.status == HarnessStatus::Takeover)
+    }
+
+    pub fn active(&self) -> impl Iterator<Item = &AgentConfig> {
+        self.configs.iter().filter(|config| config.status.is_http())
     }
 }
 
@@ -298,12 +487,71 @@ impl Config {
     /// Read the configuration out of the database (`sqlite`, table `settings`).
     pub fn load_db(connection: &rusqlite::Connection) -> Result<Config, ConfigError> {
         let text: Option<String> = connection
-            .query_row("SELECT value FROM settings WHERE key = 'config'", [], |row| row.get(0))
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'config'",
+                [],
+                |row| row.get(0),
+            )
             .optional()?;
-        match text {
-            Some(text) => Ok(toml::from_str(&text)?),
-            None => Ok(Config::default()),
+        let mut config = match text {
+            Some(text) => toml::from_str(&text)?,
+            None => Config::default(),
+        };
+        config.hydrate_probe_cache(connection);
+        Ok(config)
+    }
+
+    /// Merge persisted provider capabilities into the configuration. The probe
+    /// cache is the authoritative source of model protocol support, so a
+    /// headless `serve` sees exactly what the TUI last discovered.
+    fn hydrate_probe_cache(&mut self, connection: &rusqlite::Connection) {
+        let Ok(entries) = crate::logstore::load_probe_cache(connection) else {
+            return;
+        };
+        for (provider, text) in entries {
+            let Ok(report) = serde_json::from_str::<crate::probe::ProbeReport>(&text) else {
+                continue;
+            };
+            self.apply_probe_report(&provider, &report);
         }
+    }
+
+    /// Copy one provider probe into the provider layer. A usage-only refresh
+    /// carries no capabilities and must not erase a previous full probe.
+    pub fn apply_probe_report(
+        &mut self,
+        provider: &str,
+        report: &crate::probe::ProbeReport,
+    ) -> bool {
+        if report.protocols.is_empty() && report.models.is_empty() && report.models_error.is_none()
+        {
+            return false;
+        }
+        let Some(entry) = self.providers.get_mut(provider) else {
+            return false;
+        };
+        let mut changed = false;
+        if !report.protocols.is_empty() && entry.protocols != report.protocols {
+            entry.protocols = report.protocols.clone();
+            changed = true;
+        }
+        if !report.models.is_empty() || report.models_error.is_none() {
+            let models: Vec<ProviderModel> = report
+                .models
+                .iter()
+                .map(|model| ProviderModel {
+                    id: model.id.clone(),
+                    display_name: model.display_name.clone(),
+                    context_window: model.context_window,
+                    protocols: model.protocols.clone(),
+                })
+                .collect();
+            if entry.models != models {
+                entry.models = models;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Write the configuration into the database inside one transaction.
@@ -317,87 +565,134 @@ impl Config {
         Ok(())
     }
 
+    /// Give every registered harness a default profile when its section is
+    /// missing or empty. Older migrations could leave `configs = []`, which
+    /// hid the harness (notably `claude`) from the Harness page.
+    pub fn ensure_harness_defaults(&mut self) {
+        for kind in crate::takeover::AgentKind::all() {
+            let configs = self.agents.get_or_insert_mut(kind.key());
+            if configs.configs.is_empty() {
+                configs.configs.push(AgentConfig {
+                    name: "default".into(),
+                    ..AgentConfig::default()
+                });
+            }
+        }
+    }
+
     /// Structural validation. Script compilation is checked by `Scripts`.
     pub fn validate(&self) -> Vec<ValidationError> {
         let mut errors = Vec::new();
         for (name, mm) in &self.mapped_models {
-            let mut any = false;
-            for protocol in [Protocol::Messages, Protocol::Responses, Protocol::Chat] {
-                for target in mm.chain(protocol) {
-                    any = true;
-                    if !self.providers.contains_key(&target.provider) {
-                        errors.push(ValidationError::new(
-                            format!("mapped_models.{name}.{}", protocol.key()),
-                            format!("unknown provider `{}`", target.provider),
-                        ));
-                    }
-                    if target.model.trim().is_empty() {
-                        errors.push(ValidationError::new(
-                            format!("mapped_models.{name}.{}", protocol.key()),
-                            "empty remote model name",
-                        ));
-                    }
+            for target in &mm.targets {
+                if !self.providers.contains_key(&target.provider) {
+                    errors.push(ValidationError::new(
+                        format!("mapped_models.{name}.targets"),
+                        format!("unknown provider `{}`", target.provider),
+                    ));
+                }
+                if target.model.trim().is_empty() {
+                    errors.push(ValidationError::new(
+                        format!("mapped_models.{name}.targets"),
+                        "empty remote model name",
+                    ));
                 }
             }
-            if !any {
+            if mm.targets.is_empty() {
                 errors.push(ValidationError::new(
                     format!("mapped_models.{name}"),
-                    "no target in any protocol chain",
+                    "no provider model target",
                 ));
             }
         }
-        for (agent, cfg) in [
-            ("codex", &self.agents.codex),
-            ("dsh", &self.agents.dsh),
-            ("claude", &self.agents.claude),
-            ("opencode", &self.agents.opencode),
-        ] {
-            if !cfg.enabled {
-                continue;
-            }
-            for model in &cfg.mapped_models {
-                if !self.mapped_models.contains_key(model) {
-                    errors.push(ValidationError::new(
-                        format!("agents.{agent}.mapped_models"),
-                        format!("unknown mapped model `{model}`"),
-                    ));
-                }
-            }
-            for (role, model) in &cfg.roles {
-                if !cfg.mapped_models.contains(model) {
-                    errors.push(ValidationError::new(
-                        format!("agents.{agent}.roles.{role}"),
-                        format!("`{model}` is not one of this agent's mapped_models"),
-                    ));
-                }
+        for (key, _) in self.agents.iter() {
+            if crate::takeover::AgentKind::from_key(key).is_none() {
+                errors.push(ValidationError::new(
+                    format!("agents.{key}"),
+                    format!("unknown harness `{key}`"),
+                ));
             }
         }
-        // These agents always speak one protocol: Claude Code the messages
-        // API, opencode's openai-compatible adapter the chat API. An enabled
-        // one with no chain for that protocol would expose a model that
-        // returns 400 the moment the client asks.
-        for (agent, cfg, protocol) in [
-            ("claude", &self.agents.claude, Protocol::Messages),
-            ("opencode", &self.agents.opencode, Protocol::Chat),
-        ] {
-            if !cfg.enabled {
+        for agent in crate::takeover::AgentKind::all() {
+            let Some(configs) = self.agents.get(agent.key()) else {
                 continue;
-            }
-            for model in &cfg.mapped_models {
-                let has_chain = self
-                    .mapped_models
-                    .get(model)
-                    .is_some_and(|mapped| !mapped.chain(protocol).is_empty());
-                if !has_chain {
+            };
+            let protocol = agent.protocol();
+            let mut seen = BTreeSet::new();
+            let mut takeover = 0;
+            for cfg in &configs.configs {
+                let field = format!("agents.{}.configs.{}", agent.key(), cfg.name);
+                if cfg.name.is_empty()
+                    || !cfg
+                        .name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                {
                     errors.push(ValidationError::new(
-                        format!("agents.{agent}.mapped_models"),
-                        format!(
-                            "`{model}` has no {} chain (this agent only speaks {})",
-                            protocol.key(),
-                            protocol.key()
-                        ),
+                        field.clone(),
+                        "配置名只能包含 ASCII 字母、数字、-、_、.",
                     ));
                 }
+                if !seen.insert(cfg.name.clone()) {
+                    errors.push(ValidationError::new(
+                        field.clone(),
+                        format!("duplicate harness config `{}`", cfg.name),
+                    ));
+                }
+                if cfg.status == HarnessStatus::Takeover {
+                    takeover += 1;
+                }
+                if !cfg.status.is_http() {
+                    continue;
+                }
+                for model in &cfg.mapped_models {
+                    if !self.mapped_models.contains_key(model) {
+                        errors.push(ValidationError::new(
+                            format!("{field}.mapped_models"),
+                            format!("unknown mapped model `{model}`"),
+                        ));
+                    }
+                    let has_chain = self
+                        .mapped_models
+                        .get(model)
+                        .is_some_and(|mapped| mapped.supports_protocol(self, protocol));
+                    if !has_chain {
+                        errors.push(ValidationError::new(
+                            format!("{field}.mapped_models"),
+                            format!(
+                                "`{model}` has no target supporting {} (this harness only speaks {})",
+                                protocol.key(),
+                                protocol.key()
+                            ),
+                        ));
+                    }
+                }
+                for (role, model) in &cfg.roles {
+                    if !agent.roles().contains(&role.as_str()) {
+                        errors.push(ValidationError::new(
+                            format!("{field}.roles.{role}"),
+                            format!("unknown role `{role}` for {}", agent.key()),
+                        ));
+                    }
+                    if !cfg.mapped_models.contains(model) {
+                        errors.push(ValidationError::new(
+                            format!("{field}.roles.{role}"),
+                            format!("role `{role}` points at a model not exposed by this harness"),
+                        ));
+                    }
+                    if !self.mapped_models.contains_key(model) {
+                        errors.push(ValidationError::new(
+                            format!("{field}.roles.{role}"),
+                            format!("unknown mapped model `{model}`"),
+                        ));
+                    }
+                }
+            }
+            if takeover > 1 {
+                errors.push(ValidationError::new(
+                    format!("agents.{}.configs", agent.key()),
+                    "同一个 Harness 只能有一个接管配置",
+                ));
             }
         }
         errors
@@ -467,13 +762,12 @@ default = "deepseek-v4.1-flash"
         let cfg: Config = toml::from_str(sample_toml()).unwrap();
         assert_eq!(cfg.server.listen, "127.0.0.1:15722");
         assert_eq!(cfg.failover.status, vec![408, 429, 500, 502, 503, 504]);
+        assert_eq!(cfg.mapped_models["deepseek-v4.1-flash"].targets.len(), 1);
+        assert_eq!(cfg.agents.get("codex").unwrap().configs[0].name, "default");
         assert_eq!(
-            cfg.mapped_models["deepseek-v4.1-flash"]
-                .chain(Protocol::Responses)
-                .len(),
-            1
+            cfg.agents.get("codex").unwrap().configs[0].status,
+            HarnessStatus::Takeover
         );
-        assert_eq!(cfg.agents.dsh.profiles_or_default(), vec!["tui"]);
         assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
     }
 
@@ -484,28 +778,98 @@ default = "deepseek-v4.1-flash"
         cfg.mapped_models
             .get_mut("deepseek-v4.1-flash")
             .unwrap()
-            .responses[0]
+            .targets[0]
             .provider = "ghost".into();
         let errors = cfg.validate();
-        assert!(errors.iter().any(|e| e.message.contains("unknown provider")));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("unknown provider"))
+        );
         // 2. enabled agent references a missing mapped model
         let mut cfg: Config = toml::from_str(sample_toml()).unwrap();
-        cfg.agents.codex.mapped_models.push("nope".into());
+        cfg.agents.get_mut("codex").unwrap().configs[0]
+            .mapped_models
+            .push("nope".into());
         let errors = cfg.validate();
-        assert!(errors.iter().any(|e| e.message.contains("unknown mapped model")));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("unknown mapped model"))
+        );
         // 3. a mapped model with no chain at all
         let mut cfg: Config = toml::from_str(sample_toml()).unwrap();
-        cfg.mapped_models.insert("empty".into(), MappedModel::default());
+        cfg.mapped_models
+            .insert("empty".into(), MappedModel::default());
         let errors = cfg.validate();
         assert!(errors.iter().any(|e| e.field == "mapped_models.empty"));
         // 4. role points at a model the agent did not pick
         let mut cfg: Config = toml::from_str(sample_toml()).unwrap();
-        cfg.agents
-            .codex
+        cfg.agents.get_mut("codex").unwrap().configs[0]
             .roles
             .insert("default".into(), "other".into());
         let errors = cfg.validate();
-        assert!(errors.iter().any(|e| e.field == "agents.codex.roles.default"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.field == "agents.codex.configs.default.roles.default")
+        );
+    }
+
+    #[test]
+    fn one_harness_allows_only_one_takeover_profile() {
+        let mut cfg: Config = toml::from_str(sample_toml()).unwrap();
+        cfg.agents
+            .get_or_insert_mut("codex")
+            .configs
+            .push(AgentConfig {
+                name: "second".into(),
+                status: HarnessStatus::Takeover,
+                mapped_models: vec!["deepseek-v4.1-flash".into()],
+                ..AgentConfig::default()
+            });
+        let errors = cfg.validate();
+        assert!(errors.iter().any(|error| {
+            error.field == "agents.codex.configs" && error.message.contains("只能有一个接管配置")
+        }));
+    }
+
+    #[test]
+    fn named_harness_profiles_roundtrip() {
+        let mut cfg: Config = toml::from_str(sample_toml()).unwrap();
+        cfg.agents
+            .get_or_insert_mut("codex")
+            .configs
+            .push(AgentConfig {
+                name: "work".into(),
+                status: HarnessStatus::Http,
+                mapped_models: vec!["deepseek-v4.1-flash".into()],
+                ..AgentConfig::default()
+            });
+        let dir = tempfile::tempdir().unwrap();
+        let connection = rusqlite::Connection::open(dir.path().join("db.sqlite")).unwrap();
+        init_settings(&connection).unwrap();
+        cfg.save_db(&connection).unwrap();
+        let loaded = Config::load_db(&connection).unwrap();
+        assert_eq!(loaded.agents.get("codex").unwrap().configs.len(), 2);
+        assert_eq!(loaded.agents.get("codex").unwrap().configs[1].name, "work");
+        assert_eq!(
+            loaded.agents.get("codex").unwrap().configs[1].status,
+            HarnessStatus::Http
+        );
+    }
+
+    #[test]
+    fn unknown_harness_keys_are_rejected_without_blocking_known_ones() {
+        let mut cfg: Config = toml::from_str(sample_toml()).unwrap();
+        cfg.agents.set("unknown-cli", HarnessConfigs::default());
+        let errors = cfg.validate();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.field == "agents.unknown-cli")
+        );
+        assert!(cfg.agents.get("codex").is_some());
     }
 
     #[test]
@@ -520,10 +884,78 @@ default = "deepseek-v4.1-flash"
     }
 
     #[test]
+    fn provider_probe_models_and_protocols_are_persisted() {
+        let mut cfg = Config::default();
+        cfg.providers.insert("p".into(), Provider::default());
+        let report = crate::probe::ProbeReport {
+            protocols: [Protocol::Messages, Protocol::Responses, Protocol::Chat].into(),
+            models: vec![crate::probe::ModelInfo {
+                id: "model-a".into(),
+                display_name: Some("Model A".into()),
+                context_window: Some(128_000),
+                protocols: Some([Protocol::Messages, Protocol::Chat].into()),
+            }],
+            ..crate::probe::ProbeReport::default()
+        };
+        assert!(cfg.apply_probe_report("p", &report));
+        {
+            let provider = cfg.providers.get("p").unwrap();
+            assert_eq!(provider.protocols.len(), 3);
+            assert_eq!(provider.models.len(), 1);
+            assert_eq!(
+                provider.protocols_for_model("model-a"),
+                [Protocol::Messages, Protocol::Chat].into()
+            );
+        }
+
+        // A later successful /models probe replaces the complete model list;
+        // failed probes keep the last good list.
+        let refreshed = crate::probe::ProbeReport {
+            protocols: [Protocol::Chat].into(),
+            models: vec![crate::probe::ModelInfo {
+                id: "model-b".into(),
+                ..crate::probe::ModelInfo::default()
+            }],
+            ..crate::probe::ProbeReport::default()
+        };
+        assert!(cfg.apply_probe_report("p", &refreshed));
+        let provider = cfg.providers.get("p").unwrap();
+        assert_eq!(
+            provider
+                .models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["model-b"]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let connection = rusqlite::Connection::open(dir.path().join("db.sqlite")).unwrap();
+        init_settings(&connection).unwrap();
+        cfg.save_db(&connection).unwrap();
+        let loaded = Config::load_db(&connection).unwrap();
+        assert_eq!(loaded.providers["p"].models, provider.models);
+        assert_eq!(loaded.providers["p"].protocols, provider.protocols);
+    }
+
+    #[test]
     fn load_db_without_settings_is_default() {
         let dir = tempfile::tempdir().unwrap();
         let connection = rusqlite::Connection::open(dir.path().join("db.sqlite")).unwrap();
         init_settings(&connection).unwrap();
         assert_eq!(Config::load_db(&connection).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn ensure_harness_defaults_fills_empty_and_missing_sections() {
+        let mut cfg = Config::default();
+        cfg.agents.set("claude", HarnessConfigs::default());
+        cfg.ensure_harness_defaults();
+        for kind in crate::takeover::AgentKind::all() {
+            let configs = cfg.agents.get(kind.key()).unwrap();
+            assert_eq!(configs.configs.len(), 1, "{}", kind.key());
+            assert_eq!(configs.configs[0].name, "default");
+            assert_eq!(configs.configs[0].status, HarnessStatus::Off);
+        }
     }
 }

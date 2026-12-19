@@ -22,6 +22,7 @@ pub struct Usage {
     pub output_tokens: Option<i64>,
     pub cache_read_tokens: Option<i64>,
     pub cache_creation_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
 }
 
 impl Usage {
@@ -30,6 +31,7 @@ impl Usage {
         merge(&mut self.output_tokens, other.output_tokens);
         merge(&mut self.cache_read_tokens, other.cache_read_tokens);
         merge(&mut self.cache_creation_tokens, other.cache_creation_tokens);
+        merge(&mut self.reasoning_tokens, other.reasoning_tokens);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -37,6 +39,7 @@ impl Usage {
             && self.output_tokens.is_none()
             && self.cache_read_tokens.is_none()
             && self.cache_creation_tokens.is_none()
+            && self.reasoning_tokens.is_none()
     }
 }
 
@@ -52,6 +55,7 @@ pub fn classify(protocol: Protocol, event: Option<&str>, data: &str) -> SseClass
         Protocol::Messages => classify_messages(event, data),
         Protocol::Responses => classify_responses(event, data),
         Protocol::Chat => classify_chat(data),
+        Protocol::Gemini => classify_gemini(data),
     }
 }
 
@@ -91,9 +95,12 @@ fn classify_responses(event: Option<&str>, data: &str) -> SseClass {
             extract_error_message(Protocol::Responses, &parse(data))
                 .unwrap_or_else(|| "upstream error".into()),
         ),
-        Some("response.completed" | "response.created" | "response.in_progress" | "response.output_item.added") => {
-            SseClass::Meta
-        }
+        Some(
+            "response.completed"
+            | "response.created"
+            | "response.in_progress"
+            | "response.output_item.added",
+        ) => SseClass::Meta,
         _ => SseClass::Ignore,
     }
 }
@@ -125,6 +132,49 @@ fn classify_chat(data: &str) -> SseClass {
     SseClass::Meta
 }
 
+fn classify_gemini(data: &str) -> SseClass {
+    if data.trim() == "[DONE]" {
+        return SseClass::Meta;
+    }
+    let json = parse(data);
+    if json.get("error").is_some_and(|error| !error.is_null()) {
+        return SseClass::Error(
+            extract_error_message(Protocol::Gemini, &json)
+                .unwrap_or_else(|| "upstream error".into()),
+        );
+    }
+    if let Some(candidates) = json.get("candidates").and_then(Value::as_array) {
+        for candidate in candidates {
+            if let Some(parts) = candidate
+                .get("content")
+                .and_then(|content| content.get("parts"))
+                .and_then(Value::as_array)
+                && parts.iter().any(|part| {
+                    [
+                        "text",
+                        "functionCall",
+                        "executableCode",
+                        "codeExecutionResult",
+                    ]
+                    .iter()
+                    .any(|key| {
+                        part.get(*key)
+                            .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
+                    })
+                })
+            {
+                return SseClass::Content;
+            }
+        }
+        return SseClass::Meta;
+    }
+    if json.get("usageMetadata").is_some() {
+        SseClass::Meta
+    } else {
+        SseClass::Ignore
+    }
+}
+
 fn parse(data: &str) -> Value {
     serde_json::from_str(data).unwrap_or(Value::Null)
 }
@@ -141,11 +191,7 @@ pub fn extract_error_message(protocol: Protocol, json: &Value) -> Option<String>
             .get("message")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .or_else(|| {
-                map.get("type")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            }),
+            .or_else(|| map.get("type").and_then(Value::as_str).map(str::to_string)),
         Some(Value::Null) | None => json
             .get("message")
             .and_then(Value::as_str)
@@ -169,26 +215,48 @@ pub fn extract_usage(protocol: Protocol, json: &Value) -> Option<Usage> {
             .and_then(|r| r.get("usage"))
             .or_else(|| json.get("usage"))?,
         Protocol::Chat => json.get("usage")?,
+        Protocol::Gemini => json.get("usageMetadata")?,
     };
     if usage.is_null() {
         return None;
     }
     let mut result = Usage {
-        input_tokens: field(usage, &["input_tokens", "prompt_tokens"]),
-        output_tokens: field(usage, &["output_tokens", "completion_tokens"]),
+        input_tokens: field(
+            usage,
+            &["input_tokens", "prompt_tokens", "promptTokenCount"],
+        ),
+        output_tokens: field(
+            usage,
+            &["output_tokens", "completion_tokens", "candidatesTokenCount"],
+        ),
         cache_read_tokens: field(usage, &["cache_read_input_tokens"]),
         cache_creation_tokens: usage
             .get("cache_creation_input_tokens")
             .and_then(Value::as_i64),
+        reasoning_tokens: field(usage, &["reasoning_output_tokens", "thoughtsTokenCount"]),
     };
-    if let Some(details) = usage.get("prompt_tokens_details") {
-        if let Some(cached) = details.get("cached_tokens").and_then(Value::as_i64) {
-            result.cache_read_tokens = Some(cached);
-        }
+    if protocol == Protocol::Gemini {
+        result.cache_read_tokens = field(usage, &["cachedContentTokenCount"]);
     }
-    if let Some(details) = usage.get("input_tokens_details") {
-        if let Some(cached) = details.get("cached_tokens").and_then(Value::as_i64) {
-            result.cache_read_tokens = Some(cached);
+    if let Some(details) = usage.get("prompt_tokens_details")
+        && let Some(cached) = details.get("cached_tokens").and_then(Value::as_i64)
+    {
+        result.cache_read_tokens = Some(cached);
+    }
+    if let Some(details) = usage.get("input_tokens_details")
+        && let Some(cached) = details.get("cached_tokens").and_then(Value::as_i64)
+    {
+        result.cache_read_tokens = Some(cached);
+    }
+    for details in [
+        usage.get("completion_tokens_details"),
+        usage.get("output_tokens_details"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(reasoning) = details.get("reasoning_tokens").and_then(Value::as_i64) {
+            result.reasoning_tokens = Some(reasoning);
         }
     }
     Some(result)
@@ -294,37 +362,67 @@ mod tests {
     #[test]
     fn messages_classification() {
         assert_eq!(
-            classify(Protocol::Messages, Some("content_block_delta"), r#"{"delta":{"type":"text_delta","text":"hi"}}"#),
+            classify(
+                Protocol::Messages,
+                Some("content_block_delta"),
+                r#"{"delta":{"type":"text_delta","text":"hi"}}"#
+            ),
             SseClass::Content
         );
         assert_eq!(
-            classify(Protocol::Messages, Some("content_block_delta"), r#"{"delta":{"type":"thinking_delta"}}"#),
+            classify(
+                Protocol::Messages,
+                Some("content_block_delta"),
+                r#"{"delta":{"type":"thinking_delta"}}"#
+            ),
             SseClass::Content
         );
         assert_eq!(
-            classify(Protocol::Messages, Some("error"), r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#),
+            classify(
+                Protocol::Messages,
+                Some("error"),
+                r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#
+            ),
             SseClass::Error("Overloaded".into())
         );
-        assert_eq!(classify(Protocol::Messages, Some("message_start"), "{}"), SseClass::Meta);
+        assert_eq!(
+            classify(Protocol::Messages, Some("message_start"), "{}"),
+            SseClass::Meta
+        );
     }
 
     #[test]
     fn responses_classification() {
         assert_eq!(
-            classify(Protocol::Responses, Some("response.output_text.delta"), r#"{"delta":"hi"}"#),
+            classify(
+                Protocol::Responses,
+                Some("response.output_text.delta"),
+                r#"{"delta":"hi"}"#
+            ),
             SseClass::Content
         );
         assert_eq!(
-            classify(Protocol::Responses, Some("response.failed"), r#"{"response":{"error":{"message":"boom"}}}"#),
+            classify(
+                Protocol::Responses,
+                Some("response.failed"),
+                r#"{"response":{"error":{"message":"boom"}}}"#
+            ),
             SseClass::Error("boom".into())
         );
-        assert_eq!(classify(Protocol::Responses, Some("response.completed"), "{}"), SseClass::Meta);
+        assert_eq!(
+            classify(Protocol::Responses, Some("response.completed"), "{}"),
+            SseClass::Meta
+        );
     }
 
     #[test]
     fn chat_classification() {
         assert_eq!(
-            classify(Protocol::Chat, None, r#"{"choices":[{"delta":{"content":"hi"}}]}"#),
+            classify(
+                Protocol::Chat,
+                None,
+                r#"{"choices":[{"delta":{"content":"hi"}}]}"#
+            ),
             SseClass::Content
         );
         assert_eq!(classify(Protocol::Chat, None, "[DONE]"), SseClass::Meta);
@@ -332,23 +430,59 @@ mod tests {
             classify(Protocol::Chat, None, r#"{"error":{"message":"nope"}}"#),
             SseClass::Error("nope".into())
         );
+        assert_eq!(
+            classify(
+                Protocol::Gemini,
+                None,
+                r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#
+            ),
+            SseClass::Content
+        );
+        assert_eq!(
+            classify(
+                Protocol::Gemini,
+                None,
+                r#"{"candidates":[{"content":{"parts":[]},"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":1}}"#
+            ),
+            SseClass::Meta
+        );
+        assert_eq!(
+            classify(Protocol::Gemini, None, r#"{"error":{"message":"nope"}}"#),
+            SseClass::Error("nope".into())
+        );
     }
 
     #[test]
     fn usage_extraction_all_protocols() {
-        let messages = parse(r#"{"message":{"usage":{"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":7}}}"#);
+        let messages = parse(
+            r#"{"message":{"usage":{"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":7}}}"#,
+        );
         let usage = extract_usage(Protocol::Messages, &messages).unwrap();
         assert_eq!(usage.input_tokens, Some(10));
         assert_eq!(usage.cache_read_tokens, Some(7));
-        let responses = parse(r#"{"response":{"usage":{"input_tokens":11,"output_tokens":3,"input_tokens_details":{"cached_tokens":8}}}}"#);
+        let responses = parse(
+            r#"{"response":{"usage":{"input_tokens":11,"output_tokens":3,"input_tokens_details":{"cached_tokens":8},"output_tokens_details":{"reasoning_tokens":2}}}}"#,
+        );
         let usage = extract_usage(Protocol::Responses, &responses).unwrap();
         assert_eq!(usage.input_tokens, Some(11));
         assert_eq!(usage.cache_read_tokens, Some(8));
-        let chat = parse(r#"{"usage":{"prompt_tokens":12,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":9}}}"#);
+        assert_eq!(usage.reasoning_tokens, Some(2));
+        let chat = parse(
+            r#"{"usage":{"prompt_tokens":12,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":9},"completion_tokens_details":{"reasoning_tokens":3}}}"#,
+        );
         let usage = extract_usage(Protocol::Chat, &chat).unwrap();
         assert_eq!(usage.input_tokens, Some(12));
         assert_eq!(usage.output_tokens, Some(4));
         assert_eq!(usage.cache_read_tokens, Some(9));
+        assert_eq!(usage.reasoning_tokens, Some(3));
+        let gemini = parse(
+            r#"{"usageMetadata":{"promptTokenCount":13,"candidatesTokenCount":5,"cachedContentTokenCount":7,"thoughtsTokenCount":2}}"#,
+        );
+        let usage = extract_usage(Protocol::Gemini, &gemini).unwrap();
+        assert_eq!(usage.input_tokens, Some(13));
+        assert_eq!(usage.output_tokens, Some(5));
+        assert_eq!(usage.cache_read_tokens, Some(7));
+        assert_eq!(usage.reasoning_tokens, Some(2));
     }
 
     #[test]

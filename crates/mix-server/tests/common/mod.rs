@@ -30,11 +30,24 @@ impl Recorded {
 
 #[derive(Clone)]
 pub enum Reply {
-    Json { status: u16, body: serde_json::Value },
-    Raw { status: u16, body: &'static str },
-    Sse { chunks: Vec<String> },
-    SseDelayed { delay: Duration, chunks: Vec<String> },
-    Sleep { delay: Duration },
+    Json {
+        status: u16,
+        body: serde_json::Value,
+    },
+    Raw {
+        status: u16,
+        body: &'static str,
+    },
+    Sse {
+        chunks: Vec<String>,
+    },
+    SseDelayed {
+        delay: Duration,
+        chunks: Vec<String>,
+    },
+    Sleep {
+        delay: Duration,
+    },
 }
 
 #[derive(Clone)]
@@ -88,10 +101,15 @@ async fn handler(
         headers,
         body,
     });
-    let reply = shared.queue.lock().unwrap().pop_front().unwrap_or(Reply::Json {
-        status: 200,
-        body: serde_json::json!({"ok": true}),
-    });
+    let reply = shared
+        .queue
+        .lock()
+        .unwrap()
+        .pop_front()
+        .unwrap_or(Reply::Json {
+            status: 200,
+            body: serde_json::json!({"ok": true}),
+        });
     match reply {
         Reply::Json { status, body } => {
             (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response()

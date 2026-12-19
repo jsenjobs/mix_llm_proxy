@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 /// A wire protocol. Routing never crosses protocols.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
     /// Anthropic Messages (`/v1/messages`).
@@ -13,6 +15,8 @@ pub enum Protocol {
     Responses,
     /// OpenAI Chat Completions (`/v1/chat/completions`).
     Chat,
+    /// Google Gemini native (`/v1beta/models/{model}:generateContent`).
+    Gemini,
 }
 
 /// How a provider expects its credential.
@@ -22,15 +26,29 @@ pub enum AuthStyle {
     Bearer,
     /// `x-api-key: <key>` plus `anthropic-version`.
     XApiKey,
+    /// `x-goog-api-key: <key>` (Gemini native).
+    XGoogApiKey,
 }
 
 impl Protocol {
+    pub const ALL: [Self; 4] = [Self::Messages, Self::Responses, Self::Chat, Self::Gemini];
+
     /// Stable key used in configuration and probe caches.
     pub fn key(self) -> &'static str {
         match self {
             Protocol::Messages => "messages",
             Protocol::Responses => "responses",
             Protocol::Chat => "chat",
+            Protocol::Gemini => "gemini",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Protocol::Messages => "Messages",
+            Protocol::Responses => "Responses",
+            Protocol::Chat => "Chat",
+            Protocol::Gemini => "Gemini",
         }
     }
 
@@ -40,6 +58,7 @@ impl Protocol {
             Protocol::Messages => "/messages",
             Protocol::Responses => "/responses",
             Protocol::Chat => "/chat/completions",
+            Protocol::Gemini => "/models",
         }
     }
 
@@ -48,17 +67,7 @@ impl Protocol {
             "messages" => Some(Protocol::Messages),
             "responses" => Some(Protocol::Responses),
             "chat" => Some(Protocol::Chat),
-            _ => None,
-        }
-    }
-
-    /// The protocol an inbound request path names, e.g. `/v1/messages`.
-    pub fn from_request_path(path: &str) -> Option<Self> {
-        let path = path.trim_end_matches('/');
-        match path {
-            "/v1/messages" => Some(Protocol::Messages),
-            "/v1/responses" => Some(Protocol::Responses),
-            "/v1/chat/completions" => Some(Protocol::Chat),
+            "gemini" => Some(Protocol::Gemini),
             _ => None,
         }
     }
@@ -67,6 +76,7 @@ impl Protocol {
     pub fn auth_style(self) -> AuthStyle {
         match self {
             Protocol::Messages => AuthStyle::XApiKey,
+            Protocol::Gemini => AuthStyle::XGoogApiKey,
             _ => AuthStyle::Bearer,
         }
     }
@@ -78,16 +88,13 @@ mod tests {
 
     #[test]
     fn protocol_roundtrip() {
-        for p in [Protocol::Messages, Protocol::Responses, Protocol::Chat] {
+        for p in Protocol::ALL {
             assert_eq!(Protocol::from_key(p.key()), Some(p));
-            assert_eq!(
-                Protocol::from_request_path(&format!("/v1{}", p.suffix())),
-                Some(p)
-            );
+            assert_eq!(Protocol::from_key(p.key()), Some(p));
         }
         assert_eq!(Protocol::from_key("bogus"), None);
-        assert_eq!(Protocol::from_request_path("/v1/bogus"), None);
         assert_eq!(Protocol::Messages.auth_style(), AuthStyle::XApiKey);
         assert_eq!(Protocol::Chat.auth_style(), AuthStyle::Bearer);
+        assert_eq!(Protocol::Gemini.auth_style(), AuthStyle::XGoogApiKey);
     }
 }

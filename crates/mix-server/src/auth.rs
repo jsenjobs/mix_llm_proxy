@@ -17,6 +17,10 @@ pub fn authorized(expected: &str, headers: &HeaderMap) -> bool {
         .get("x-api-key")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|token| token == expected)
+        || headers
+            .get("x-goog-api-key")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|token| token == expected)
 }
 
 #[cfg(test)]
@@ -36,6 +40,9 @@ mod tests {
         assert!(!authorized("other", &headers));
         let mut headers = HeaderMap::new();
         headers.insert("x-api-key", "secret".parse().unwrap());
+        assert!(authorized("secret", &headers));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-goog-api-key", "secret".parse().unwrap());
         assert!(authorized("secret", &headers));
     }
 }

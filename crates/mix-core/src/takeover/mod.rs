@@ -3,11 +3,26 @@
 //! Only the user opening an agent's proxy switch or pressing apply writes a
 //! file; every write is preceded by a backup the revert restores.
 
+pub mod agy;
 pub mod backup;
 pub mod claude;
+pub mod claude_desktop;
+pub mod codebuddy;
 pub mod codex;
+pub mod copilot;
 pub mod dsh;
+pub mod gemini;
+pub mod grok;
+pub mod hermes;
+pub mod kimi;
+pub mod mcode;
+pub mod omp;
+pub mod openclaw;
 pub mod opencode;
+pub mod pi;
+pub mod qoder;
+pub mod workbuddy;
+pub mod zcode;
 
 use std::path::{Path, PathBuf};
 
@@ -18,22 +33,370 @@ pub const ROUTE_NAME: &str = "mix-llm-proxy";
 /// The credential ref dsh resolves its gateway key from.
 pub const CREDENTIAL_REF: &str = "MIX_LLM_PROXY_API_KEY";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum AgentKind {
-    Codex,
-    Dsh,
-    Claude,
-    Opencode,
+/// Everything that is common across harnesses. The takeover callbacks are
+/// the only intentionally harness-specific part.
+#[derive(Debug)]
+pub struct HarnessSpec {
+    pub key: &'static str,
+    pub display_name: &'static str,
+    pub icon: &'static str,
+    pub protocol: crate::protocol::Protocol,
+    pub roles: &'static [&'static str],
+    pub takeover_supported: bool,
+    apply: fn(&TakeoverPaths, &Config) -> Result<(), TakeoverError>,
+    revert: fn(&TakeoverPaths) -> Result<(), TakeoverError>,
+    status: fn(&TakeoverPaths, &Config) -> TakeoverStatus,
 }
 
+static CODEX_SPEC: HarnessSpec = HarnessSpec {
+    key: "codex",
+    display_name: "Codex",
+    icon: "⬡",
+    protocol: crate::protocol::Protocol::Responses,
+    roles: &["default"],
+    takeover_supported: true,
+    apply: codex::apply,
+    revert: codex::revert,
+    status: codex::status,
+};
+
+static CLAUDE_SPEC: HarnessSpec = HarnessSpec {
+    key: "claude",
+    display_name: "Claude Code",
+    icon: "✳",
+    protocol: crate::protocol::Protocol::Messages,
+    roles: &["default", "sonnet", "opus", "fable", "haiku"],
+    takeover_supported: true,
+    apply: claude::apply,
+    revert: claude::revert,
+    status: claude::status,
+};
+
+static OPENCODE_SPEC: HarnessSpec = HarnessSpec {
+    key: "opencode",
+    display_name: "OpenCode",
+    icon: "▣",
+    protocol: crate::protocol::Protocol::Chat,
+    roles: &["default"],
+    takeover_supported: true,
+    apply: opencode::apply,
+    revert: opencode::revert,
+    status: opencode::status,
+};
+
+static GEMINI_SPEC: HarnessSpec = HarnessSpec {
+    key: "gemini",
+    display_name: "Gemini CLI",
+    icon: "✦",
+    protocol: crate::protocol::Protocol::Gemini,
+    roles: &["default"],
+    takeover_supported: true,
+    apply: gemini::apply,
+    revert: gemini::revert,
+    status: gemini::status,
+};
+
+static CLAUDE_DESKTOP_SPEC: HarnessSpec = HarnessSpec {
+    key: "claude-desktop",
+    display_name: "Claude Desktop",
+    icon: "▤",
+    protocol: crate::protocol::Protocol::Messages,
+    roles: &["default", "sonnet", "opus", "fable", "haiku"],
+    takeover_supported: false,
+    apply: claude_desktop::apply,
+    revert: claude_desktop::revert,
+    status: claude_desktop::status,
+};
+
+static OPENCLAW_SPEC: HarnessSpec = HarnessSpec {
+    key: "openclaw",
+    display_name: "OpenClaw",
+    icon: "🦞",
+    protocol: crate::protocol::Protocol::Chat,
+    roles: &["default"],
+    takeover_supported: true,
+    apply: openclaw::apply,
+    revert: openclaw::revert,
+    status: openclaw::status,
+};
+
+static PI_SPEC: HarnessSpec = HarnessSpec {
+    key: "pi",
+    display_name: "Pi",
+    icon: "π",
+    protocol: crate::protocol::Protocol::Chat,
+    roles: &[],
+    takeover_supported: true,
+    apply: pi::apply,
+    revert: pi::revert,
+    status: pi::status,
+};
+
+static HERMES_SPEC: HarnessSpec = HarnessSpec {
+    key: "hermes",
+    display_name: "Hermes",
+    icon: "⚕",
+    protocol: crate::protocol::Protocol::Chat,
+    roles: &["default"],
+    takeover_supported: true,
+    apply: hermes::apply,
+    revert: hermes::revert,
+    status: hermes::status,
+};
+
+static DSH_SPEC: HarnessSpec = HarnessSpec {
+    key: "dsh",
+    display_name: "DeepSeek Harness",
+    icon: "🐋",
+    protocol: crate::protocol::Protocol::Messages,
+    roles: &["default"],
+    takeover_supported: true,
+    apply: dsh::apply,
+    revert: dsh::revert,
+    status: dsh::status,
+};
+
+static WORKBUDDY_SPEC: HarnessSpec = HarnessSpec {
+    key: "workbuddy",
+    display_name: "WorkBuddy",
+    icon: "🛠",
+    protocol: crate::protocol::Protocol::Chat,
+    roles: &[],
+    takeover_supported: true,
+    apply: workbuddy::apply,
+    revert: workbuddy::revert,
+    status: workbuddy::status,
+};
+
+static CODEBUDDY_SPEC: HarnessSpec = HarnessSpec {
+    key: "codebuddy",
+    display_name: "CodeBuddy CLI",
+    icon: "◇",
+    protocol: crate::protocol::Protocol::Chat,
+    roles: &[],
+    takeover_supported: true,
+    apply: codebuddy::apply,
+    revert: codebuddy::revert,
+    status: codebuddy::status,
+};
+
+static KIMI_SPEC: HarnessSpec = HarnessSpec {
+    key: "kimi",
+    display_name: "Kimi Code",
+    icon: "K",
+    protocol: crate::protocol::Protocol::Chat,
+    roles: &["default"],
+    takeover_supported: true,
+    apply: kimi::apply,
+    revert: kimi::revert,
+    status: kimi::status,
+};
+
+static GROK_SPEC: HarnessSpec = HarnessSpec {
+    key: "grokbuild",
+    display_name: "Grok Build",
+    icon: "X",
+    protocol: crate::protocol::Protocol::Responses,
+    roles: &["default"],
+    takeover_supported: true,
+    apply: grok::apply,
+    revert: grok::revert,
+    status: grok::status,
+};
+
+static OMP_SPEC: HarnessSpec = HarnessSpec {
+    key: "omp",
+    display_name: "Oh My Pi",
+    icon: "⌘",
+    protocol: crate::protocol::Protocol::Chat,
+    roles: &[],
+    takeover_supported: true,
+    apply: omp::apply,
+    revert: omp::revert,
+    status: omp::status,
+};
+
+static MCODE_SPEC: HarnessSpec = HarnessSpec {
+    key: "mcode",
+    display_name: "MiniMax Code",
+    icon: "M",
+    protocol: crate::protocol::Protocol::Chat,
+    roles: &[],
+    takeover_supported: true,
+    apply: mcode::apply,
+    revert: mcode::revert,
+    status: mcode::status,
+};
+
+static QODER_SPEC: HarnessSpec = HarnessSpec {
+    key: "qoder",
+    display_name: "Qoder CLI",
+    icon: "Q",
+    protocol: crate::protocol::Protocol::Responses,
+    roles: &["default"],
+    takeover_supported: true,
+    apply: qoder::apply,
+    revert: qoder::revert,
+    status: qoder::status,
+};
+
+static COPILOT_SPEC: HarnessSpec = HarnessSpec {
+    key: "copilot",
+    display_name: "Copilot CLI",
+    icon: "◎",
+    protocol: crate::protocol::Protocol::Responses,
+    roles: &[],
+    takeover_supported: true,
+    apply: copilot::apply,
+    revert: copilot::revert,
+    status: copilot::status,
+};
+
+static ZCODE_SPEC: HarnessSpec = HarnessSpec {
+    key: "zcode",
+    display_name: "ZCode",
+    icon: "Z",
+    protocol: crate::protocol::Protocol::Responses,
+    roles: &["default"],
+    takeover_supported: true,
+    apply: zcode::apply,
+    revert: zcode::revert,
+    status: zcode::status,
+};
+
+static AGY_SPEC: HarnessSpec = HarnessSpec {
+    key: "agy",
+    display_name: "Antigravity",
+    icon: "△",
+    protocol: crate::protocol::Protocol::Gemini,
+    roles: &[],
+    takeover_supported: true,
+    apply: agy::apply,
+    revert: agy::revert,
+    status: agy::status,
+};
+
+static HARNESS_SPECS: &[&HarnessSpec] = &[
+    &CODEX_SPEC,
+    &CLAUDE_SPEC,
+    &OPENCODE_SPEC,
+    &GEMINI_SPEC,
+    &CLAUDE_DESKTOP_SPEC,
+    &OPENCLAW_SPEC,
+    &PI_SPEC,
+    &HERMES_SPEC,
+    &DSH_SPEC,
+    &WORKBUDDY_SPEC,
+    &CODEBUDDY_SPEC,
+    &KIMI_SPEC,
+    &GROK_SPEC,
+    &OMP_SPEC,
+    &MCODE_SPEC,
+    &QODER_SPEC,
+    &COPILOT_SPEC,
+    &ZCODE_SPEC,
+    &AGY_SPEC,
+];
+
+/// A registry-backed harness identity. Harness-specific behavior lives in
+/// `HarnessSpec`; callers only need the key and common metadata.
+#[derive(Clone, Copy, Debug)]
+pub struct AgentKind(&'static HarnessSpec);
+
 impl AgentKind {
+    #[allow(non_upper_case_globals)]
+    pub const Codex: Self = Self(&CODEX_SPEC);
+    #[allow(non_upper_case_globals)]
+    pub const Claude: Self = Self(&CLAUDE_SPEC);
+    #[allow(non_upper_case_globals)]
+    pub const Opencode: Self = Self(&OPENCODE_SPEC);
+    #[allow(non_upper_case_globals)]
+    pub const Gemini: Self = Self(&GEMINI_SPEC);
+    #[allow(non_upper_case_globals)]
+    pub const ClaudeDesktop: Self = Self(&CLAUDE_DESKTOP_SPEC);
+    #[allow(non_upper_case_globals)]
+    pub const Openclaw: Self = Self(&OPENCLAW_SPEC);
+    #[allow(non_upper_case_globals)]
+    pub const Pi: Self = Self(&PI_SPEC);
+    #[allow(non_upper_case_globals)]
+    pub const Hermes: Self = Self(&HERMES_SPEC);
+    #[allow(non_upper_case_globals)]
+    pub const Dsh: Self = Self(&DSH_SPEC);
+    #[allow(non_upper_case_globals)]
+    pub const Workbuddy: Self = Self(&WORKBUDDY_SPEC);
+    #[allow(non_upper_case_globals)]
+    pub const Codebuddy: Self = Self(&CODEBUDDY_SPEC);
+    #[allow(non_upper_case_globals)]
+    pub const Kimi: Self = Self(&KIMI_SPEC);
+    #[allow(non_upper_case_globals)]
+    pub const Grokbuild: Self = Self(&GROK_SPEC);
+    #[allow(non_upper_case_globals)]
+    pub const Omp: Self = Self(&OMP_SPEC);
+    #[allow(non_upper_case_globals)]
+    pub const Mcode: Self = Self(&MCODE_SPEC);
+    #[allow(non_upper_case_globals)]
+    pub const Qoder: Self = Self(&QODER_SPEC);
+    #[allow(non_upper_case_globals)]
+    pub const Copilot: Self = Self(&COPILOT_SPEC);
+    #[allow(non_upper_case_globals)]
+    pub const Zcode: Self = Self(&ZCODE_SPEC);
+    #[allow(non_upper_case_globals)]
+    pub const Agy: Self = Self(&AGY_SPEC);
+
+    pub fn all() -> impl Iterator<Item = Self> {
+        HARNESS_SPECS.iter().copied().map(Self)
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        HARNESS_SPECS
+            .iter()
+            .copied()
+            .find(|spec| spec.key == key)
+            .map(Self)
+    }
+
     pub fn key(self) -> &'static str {
-        match self {
-            AgentKind::Codex => "codex",
-            AgentKind::Dsh => "dsh",
-            AgentKind::Claude => "claude",
-            AgentKind::Opencode => "opencode",
-        }
+        self.0.key
+    }
+
+    pub fn display_name(self) -> &'static str {
+        self.0.display_name
+    }
+
+    pub fn icon(self) -> &'static str {
+        self.0.icon
+    }
+
+    pub fn roles(self) -> &'static [&'static str] {
+        self.0.roles
+    }
+
+    pub fn protocol(self) -> crate::protocol::Protocol {
+        self.0.protocol
+    }
+
+    pub fn supports_takeover(self) -> bool {
+        self.0.takeover_supported
+    }
+}
+
+impl PartialEq for AgentKind {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for AgentKind {}
+
+impl PartialOrd for AgentKind {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for AgentKind {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(other.key())
     }
 }
 
@@ -140,6 +503,164 @@ impl TakeoverPaths {
         self.home.join(".claude").join("settings.json")
     }
 
+    /// Gemini CLI reads its native gateway overrides from `~/.gemini/.env`.
+    pub fn gemini_env(&self) -> PathBuf {
+        if let Ok(dir) = std::env::var("GEMINI_CONFIG_DIR")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join(".env");
+        }
+        self.home.join(".gemini").join(".env")
+    }
+
+    /// Hermes' provider registry and default route live in one YAML file.
+    pub fn hermes_config(&self) -> PathBuf {
+        if let Ok(dir) = std::env::var("HERMES_HOME")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("config.yaml");
+        }
+        self.home.join(".hermes").join("config.yaml")
+    }
+
+    /// OpenClaw reads JSON from `OPENCLAW_CONFIG_PATH` when set.
+    pub fn openclaw_config(&self) -> PathBuf {
+        if let Ok(path) = std::env::var("OPENCLAW_CONFIG_PATH")
+            && !path.is_empty()
+        {
+            return PathBuf::from(path);
+        }
+        if let Ok(dir) = std::env::var("OPENCLAW_STATE_DIR")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("openclaw.json");
+        }
+        self.home.join(".openclaw").join("openclaw.json")
+    }
+
+    /// Pi stores additive providers in `PI_CODING_AGENT_DIR/models.json`.
+    pub fn pi_models(&self) -> PathBuf {
+        if let Ok(dir) = std::env::var("PI_CODING_AGENT_DIR")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("models.json");
+        }
+        self.home.join(".pi").join("agent").join("models.json")
+    }
+
+    pub fn workbuddy_models(&self) -> PathBuf {
+        if let Ok(dir) = std::env::var("WORKBUDDY_CONFIG_DIR")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("models.json");
+        }
+        if let Ok(dir) = std::env::var("WORKBUDDY_AI_CONFIG_DIR")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("models.json");
+        }
+        self.home.join(".workbuddy").join("models.json")
+    }
+
+    pub fn codebuddy_models(&self) -> PathBuf {
+        if let Ok(dir) = std::env::var("CODEBUDDY_CONFIG_DIR")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("models.json");
+        }
+        self.home.join(".codebuddy").join("models.json")
+    }
+
+    pub fn kimi_config(&self) -> PathBuf {
+        if let Ok(dir) = std::env::var("KIMI_CODE_HOME")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("config.toml");
+        }
+        self.home.join(".kimi-code").join("config.toml")
+    }
+
+    pub fn grok_config(&self) -> PathBuf {
+        if let Ok(dir) = std::env::var("GROK_CONFIG_DIR")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("config.toml");
+        }
+        self.home.join(".grok").join("config.toml")
+    }
+
+    pub fn omp_models(&self) -> PathBuf {
+        let agent_dir = if let Ok(dir) = std::env::var("PI_CODING_AGENT_DIR")
+            && !dir.is_empty()
+        {
+            PathBuf::from(dir)
+        } else {
+            self.home.join(".omp").join("agent")
+        };
+        for name in ["models.yml", "models.yaml"] {
+            let path = agent_dir.join(name);
+            if path.exists() {
+                return path;
+            }
+        }
+        agent_dir.join("models.yml")
+    }
+
+    pub fn mcode_config(&self) -> PathBuf {
+        for name in ["MINIMAX_DATA_DIR", "MAVIS_DATA_DIR"] {
+            if let Ok(dir) = std::env::var(name)
+                && !dir.is_empty()
+            {
+                return PathBuf::from(dir).join("config.yaml");
+            }
+        }
+        self.home.join(".minimax").join("config.yaml")
+    }
+
+    pub fn qoder_settings(&self) -> PathBuf {
+        if let Ok(dir) = std::env::var("QODER_CONFIG_DIR")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("settings.json");
+        }
+        self.home.join(".qoder").join("settings.json")
+    }
+
+    pub fn copilot_providers(&self) -> PathBuf {
+        if let Ok(path) = std::env::var("COPILOT_PROVIDERS_CONFIG")
+            && !path.is_empty()
+        {
+            return PathBuf::from(path);
+        }
+        if let Ok(dir) = std::env::var("COPILOT_HOME")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("providers.json");
+        }
+        self.home.join(".copilot").join("providers.json")
+    }
+
+    pub fn zcode_provider_config(&self) -> PathBuf {
+        if let Ok(dir) = std::env::var("ZCODE_HOME")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("v2").join("provider_config.json");
+        }
+        self.home
+            .join(".zcode")
+            .join("v2")
+            .join("provider_config.json")
+    }
+
+    pub fn agy_config(&self) -> PathBuf {
+        if let Ok(dir) = std::env::var("AGY_CONFIG_DIR")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("config.json");
+        }
+        self.home.join(".gemini").join("config").join("config.json")
+    }
+
     /// The XDG config directory (`~/.config`).
     fn config_dir(&self) -> PathBuf {
         if let Ok(dir) = std::env::var("XDG_CONFIG_HOME")
@@ -165,6 +686,21 @@ pub fn gateway_base(config: &Config) -> String {
     format!("http://{host}:{}", port_of(listen))
 }
 
+pub fn gateway_profile_base(config: &Config, kind: AgentKind, profile: &str) -> String {
+    format!("{}/{}/{}", gateway_base(config), kind.key(), profile)
+}
+
+pub(crate) fn takeover_config(
+    config: &Config,
+    kind: AgentKind,
+) -> Result<&crate::config::AgentConfig, TakeoverError> {
+    config
+        .agents
+        .get(kind.key())
+        .and_then(|configs| configs.takeover())
+        .ok_or_else(|| TakeoverError::Conflict(format!("{} has no takeover config", kind.key())))
+}
+
 pub fn port_of(listen: &str) -> u16 {
     listen
         .rsplit_once(':')
@@ -181,34 +717,37 @@ pub fn inbound_token(config: &Config) -> String {
     }
 }
 
-/// Every agent's status, computed without writing anything.
+/// Every registered harness's status, computed without writing anything.
 pub fn status_all(paths: &TakeoverPaths, config: &Config) -> Vec<(AgentKind, TakeoverStatus)> {
-    vec![
-        (AgentKind::Codex, codex::status(paths, config)),
-        (AgentKind::Dsh, dsh::status(paths, config)),
-        (AgentKind::Claude, claude::status(paths, config)),
-        (AgentKind::Opencode, opencode::status(paths, config)),
-    ]
+    AgentKind::all()
+        .map(|kind| {
+            let status = if kind.supports_takeover() {
+                (kind.0.status)(paths, config)
+            } else {
+                TakeoverStatus::NotSupported
+            };
+            (kind, status)
+        })
+        .collect()
 }
 
-/// Write one agent's managed configuration.
+/// Write one harness's managed configuration.
 pub fn apply(paths: &TakeoverPaths, config: &Config, kind: AgentKind) -> Result<(), TakeoverError> {
-    match kind {
-        AgentKind::Codex => codex::apply(paths, config),
-        AgentKind::Dsh => dsh::apply(paths, config),
-        AgentKind::Claude => claude::apply(paths, config),
-        AgentKind::Opencode => opencode::apply(paths, config),
+    if !kind.supports_takeover() {
+        return Err(TakeoverError::Conflict(format!(
+            "{} takeover is not supported; use HTTP-only mode",
+            kind.display_name()
+        )));
     }
+    (kind.0.apply)(paths, config)
 }
 
-/// Restore one agent's most recent backup.
+/// Restore one harness's most recent backup.
 pub fn revert(paths: &TakeoverPaths, kind: AgentKind) -> Result<(), TakeoverError> {
-    match kind {
-        AgentKind::Codex => codex::revert(paths),
-        AgentKind::Dsh => dsh::revert(paths),
-        AgentKind::Claude => claude::revert(paths),
-        AgentKind::Opencode => opencode::revert(paths),
+    if !kind.supports_takeover() {
+        return Ok(());
     }
+    (kind.0.revert)(paths)
 }
 
 pub(crate) fn read_to_string(path: &Path) -> Result<Option<String>, TakeoverError> {
@@ -227,4 +766,48 @@ pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<(), TakeoverEr
     std::fs::write(&tmp, contents)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn harness_registry_has_unique_keys_and_complete_metadata() {
+        let mut keys = BTreeSet::new();
+        for harness in AgentKind::all() {
+            assert!(keys.insert(harness.key()), "duplicate {}", harness.key());
+            assert!(!harness.display_name().is_empty());
+            assert!(!harness.icon().is_empty());
+            assert!(AgentKind::from_key(harness.key()).is_some());
+        }
+        for key in [
+            "claude",
+            "claude-desktop",
+            "codex",
+            "gemini",
+            "grokbuild",
+            "opencode",
+            "openclaw",
+            "hermes",
+            "pi",
+            "mcode",
+            "kimi",
+            "dsh",
+            "agy",
+            "omp",
+            "copilot",
+            "workbuddy",
+            "codebuddy",
+            "zcode",
+            "qoder",
+        ] {
+            assert!(keys.contains(key), "missing {key}");
+        }
+        assert!(AgentKind::Claude.roles().contains(&"opus"));
+        assert!(AgentKind::ClaudeDesktop.roles().contains(&"opus"));
+        assert!(AgentKind::Pi.roles().is_empty());
+        assert!(!AgentKind::ClaudeDesktop.supports_takeover());
+    }
 }

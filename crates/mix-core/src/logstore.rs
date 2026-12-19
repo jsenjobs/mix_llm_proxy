@@ -25,12 +25,15 @@ pub struct RequestRecord {
     pub output_tokens: Option<i64>,
     pub cache_read_tokens: Option<i64>,
     pub cache_creation_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
     pub latency_ms: Option<i64>,
     pub first_token_ms: Option<i64>,
     pub duration_ms: i64,
     pub error_message: Option<String>,
     pub client: Option<String>,
     pub session_id: Option<String>,
+    pub harness: Option<String>,
+    pub config_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -45,6 +48,9 @@ pub struct AttemptRecord {
     pub error_message: Option<String>,
     pub first_token_ms: Option<i64>,
     pub duration_ms: i64,
+    /// Captured only when the target has failure I/O logging enabled.
+    pub request_body: Option<String>,
+    pub response_body: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -53,12 +59,14 @@ pub struct LogFilter {
     pub model: Option<String>,
     pub provider: Option<String>,
     pub status: Option<i32>,
+    /// Only requests whose status code is at least this (e.g. 400 for errors).
+    pub min_status: Option<i32>,
     pub failover_only: bool,
     pub since_ms: Option<i64>,
     pub text: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestRow {
     pub request_id: String,
     pub started_at_ms: i64,
@@ -67,11 +75,47 @@ pub struct RequestRow {
     pub stream: bool,
     pub status_code: i32,
     pub final_provider: Option<String>,
+    pub final_model: Option<String>,
     pub attempts: u32,
     pub failover: bool,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+    pub cache_creation_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
+    pub latency_ms: Option<i64>,
     pub first_token_ms: Option<i64>,
     pub duration_ms: i64,
     pub error_message: Option<String>,
+    pub client: Option<String>,
+    pub session_id: Option<String>,
+    pub harness: Option<String>,
+    pub config_name: Option<String>,
+}
+
+impl RequestRow {
+    /// Tokens generated after the first content token. For non-streaming
+    /// responses there is no TTFT, so the whole response duration is used.
+    pub fn generation_ms(&self) -> Option<i64> {
+        let duration = self.duration_ms;
+        if duration <= 0 {
+            return None;
+        }
+        let generation = match self.first_token_ms {
+            Some(ttft) if ttft >= 0 && ttft < duration => duration - ttft,
+            _ => duration,
+        };
+        (generation > 0).then_some(generation)
+    }
+
+    pub fn output_tokens_per_sec(&self) -> Option<f64> {
+        let output = self.output_tokens?;
+        if output <= 0 {
+            return None;
+        }
+        let generation_ms = self.generation_ms()?;
+        Some(output as f64 * 1000.0 / generation_ms as f64)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -80,6 +124,11 @@ pub struct Stats {
     pub ok: u64,
     pub failover: u64,
     pub avg_first_token_ms: Option<f64>,
+    pub output_tokens_per_sec: Option<f64>,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
 }
 
 enum LogItem {
@@ -179,7 +228,9 @@ impl LogStore {
         let connection = self.reader()?;
         let mut sql = String::from(
             "SELECT request_id, started_at_ms, protocol, external_model, stream, status_code, \
-             final_provider, attempts, failover, first_token_ms, duration_ms, error_message \
+             final_provider, final_model, attempts, failover, input_tokens, output_tokens, \
+             cache_read_tokens, cache_creation_tokens, reasoning_tokens, latency_ms, \
+             first_token_ms, duration_ms, error_message, client, session_id, harness, config_name \
              FROM requests WHERE 1=1",
         );
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -198,6 +249,10 @@ impl LogStore {
         if let Some(status) = filter.status {
             sql.push_str(" AND status_code = ?");
             params.push(Box::new(status));
+        }
+        if let Some(min_status) = filter.min_status {
+            sql.push_str(" AND status_code >= ?");
+            params.push(Box::new(min_status));
         }
         if filter.failover_only {
             sql.push_str(" AND failover = 1");
@@ -225,11 +280,22 @@ impl LogStore {
                 stream: row.get::<_, i64>(4)? != 0,
                 status_code: row.get(5)?,
                 final_provider: row.get(6)?,
-                attempts: row.get::<_, i64>(7)? as u32,
-                failover: row.get::<_, i64>(8)? != 0,
-                first_token_ms: row.get(9)?,
-                duration_ms: row.get(10)?,
-                error_message: row.get(11)?,
+                final_model: row.get(7)?,
+                attempts: row.get::<_, i64>(8)? as u32,
+                failover: row.get::<_, i64>(9)? != 0,
+                input_tokens: row.get(10)?,
+                output_tokens: row.get(11)?,
+                cache_read_tokens: row.get(12)?,
+                cache_creation_tokens: row.get(13)?,
+                reasoning_tokens: row.get(14)?,
+                latency_ms: row.get(15)?,
+                first_token_ms: row.get(16)?,
+                duration_ms: row.get(17)?,
+                error_message: row.get(18)?,
+                client: row.get(19)?,
+                session_id: row.get(20)?,
+                harness: row.get(21)?,
+                config_name: row.get(22)?,
             })
         })?;
         rows.collect()
@@ -239,7 +305,8 @@ impl LogStore {
         let connection = self.reader()?;
         let mut statement = connection.prepare(
             "SELECT request_id, attempt, provider, model, status_code, outcome, error_message, \
-             first_token_ms, duration_ms FROM attempts WHERE request_id = ? ORDER BY attempt",
+             first_token_ms, duration_ms, request_body, response_body \
+             FROM attempts WHERE request_id = ? ORDER BY attempt",
         )?;
         let rows = statement.query_map([request_id], |row| {
             Ok(AttemptRecord {
@@ -252,6 +319,8 @@ impl LogStore {
                 error_message: row.get(6)?,
                 first_token_ms: row.get(7)?,
                 duration_ms: row.get(8)?,
+                request_body: row.get(9)?,
+                response_body: row.get(10)?,
             })
         })?;
         rows.collect()
@@ -259,17 +328,56 @@ impl LogStore {
 
     pub fn stats_since(&self, since_ms: i64) -> rusqlite::Result<Stats> {
         let connection = self.reader()?;
-        let (total, ok, failover, avg): (i64, i64, i64, Option<f64>) = connection.query_row(
-            "SELECT COUNT(*), SUM(status_code < 400 AND status_code > 0), SUM(failover), \
-             AVG(first_token_ms) FROM requests WHERE started_at_ms >= ?",
+        let (
+            total,
+            ok,
+            failover,
+            avg,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+            generated_tokens,
+            generation_ms,
+        ): (i64, i64, i64, Option<f64>, i64, i64, i64, i64, i64, i64) = connection.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(status_code < 400 AND status_code > 0), 0), \
+             COALESCE(SUM(failover), 0), AVG(first_token_ms), \
+             COALESCE(SUM(COALESCE(input_tokens, 0)), 0), \
+             COALESCE(SUM(COALESCE(output_tokens, 0)), 0), \
+             COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0), \
+             COALESCE(SUM(COALESCE(cache_creation_tokens, 0)), 0), \
+             COALESCE(SUM(CASE WHEN output_tokens > 0 AND duration_ms > COALESCE(first_token_ms, 0) \
+                      THEN output_tokens ELSE 0 END), 0), \
+             COALESCE(SUM(CASE WHEN output_tokens > 0 AND duration_ms > COALESCE(first_token_ms, 0) \
+                      THEN duration_ms - COALESCE(first_token_ms, 0) ELSE 0 END), 0) \
+             FROM requests WHERE started_at_ms >= ?",
             [since_ms],
-            |row| Ok((row.get(0)?, row.get::<_, Option<i64>>(1)?.unwrap_or(0), row.get::<_, Option<i64>>(2)?.unwrap_or(0), row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                    row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                ))
+            },
         )?;
         Ok(Stats {
             total: total as u64,
             ok: ok as u64,
             failover: failover as u64,
             avg_first_token_ms: avg,
+            output_tokens_per_sec: (generation_ms > 0)
+                .then_some(generated_tokens as f64 * 1000.0 / generation_ms as f64),
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
         })
     }
 
@@ -280,7 +388,8 @@ impl LogStore {
             "DELETE FROM attempts WHERE request_id IN (SELECT request_id FROM requests WHERE started_at_ms < ?1)",
             [before_ms],
         )?;
-        let removed = connection.execute("DELETE FROM requests WHERE started_at_ms < ?1", [before_ms])?;
+        let removed =
+            connection.execute("DELETE FROM requests WHERE started_at_ms < ?1", [before_ms])?;
         Ok(removed)
     }
 }
@@ -307,15 +416,16 @@ fn worker(path: &Path, rx: Receiver<LogItem>) {
         .prepare(
             "INSERT OR REPLACE INTO requests (request_id, started_at_ms, protocol, external_model, \
              stream, status_code, final_provider, final_model, attempts, failover, input_tokens, \
-             output_tokens, cache_read_tokens, cache_creation_tokens, latency_ms, first_token_ms, \
-             duration_ms, error_message, client, session_id) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+             output_tokens, cache_read_tokens, cache_creation_tokens, reasoning_tokens, latency_ms, \
+             first_token_ms, duration_ms, error_message, client, session_id, harness, config_name) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
         )
         .expect("prepare request insert");
     let mut insert_attempt = connection
         .prepare(
             "INSERT OR REPLACE INTO attempts (request_id, attempt, provider, model, status_code, \
-             outcome, error_message, first_token_ms, duration_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+             outcome, error_message, first_token_ms, duration_ms, request_body, response_body) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
         )
         .expect("prepare attempt insert");
     for item in rx {
@@ -336,12 +446,15 @@ fn worker(path: &Path, rx: Receiver<LogItem>) {
                     record.output_tokens,
                     record.cache_read_tokens,
                     record.cache_creation_tokens,
+                    record.reasoning_tokens,
                     record.latency_ms,
                     record.first_token_ms,
                     record.duration_ms,
                     record.error_message,
                     record.client,
                     record.session_id,
+                    record.harness,
+                    record.config_name,
                 ]);
             }
             LogItem::Attempt(record) => {
@@ -355,6 +468,8 @@ fn worker(path: &Path, rx: Receiver<LogItem>) {
                     record.error_message,
                     record.first_token_ms,
                     record.duration_ms,
+                    record.request_body,
+                    record.response_body,
                 ]);
             }
             LogItem::Flush(done) => {
@@ -382,12 +497,15 @@ fn init_schema(connection: &Connection) -> rusqlite::Result<()> {
             output_tokens INTEGER,
             cache_read_tokens INTEGER,
             cache_creation_tokens INTEGER,
+            reasoning_tokens INTEGER,
             latency_ms INTEGER,
             first_token_ms INTEGER,
             duration_ms INTEGER NOT NULL DEFAULT 0,
             error_message TEXT,
             client TEXT,
-            session_id TEXT
+            session_id TEXT,
+            harness TEXT,
+            config_name TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_requests_started ON requests(started_at_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_requests_model ON requests(external_model);
@@ -402,6 +520,8 @@ fn init_schema(connection: &Connection) -> rusqlite::Result<()> {
             error_message TEXT,
             first_token_ms INTEGER,
             duration_ms INTEGER NOT NULL DEFAULT 0,
+            request_body TEXT,
+            response_body TEXT,
             PRIMARY KEY (request_id, attempt)
         );
         CREATE TABLE IF NOT EXISTS settings (
@@ -414,11 +534,37 @@ fn init_schema(connection: &Connection) -> rusqlite::Result<()> {
             report TEXT NOT NULL,
             updated_at INTEGER NOT NULL
         );",
-    )
+    )?;
+    ensure_column(connection, "requests", "reasoning_tokens", "INTEGER")?;
+    ensure_column(connection, "requests", "harness", "TEXT")?;
+    ensure_column(connection, "requests", "config_name", "TEXT")?;
+    ensure_column(connection, "attempts", "request_body", "TEXT")?;
+    ensure_column(connection, "attempts", "response_body", "TEXT")?;
+    Ok(())
+}
+
+fn ensure_column(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    declaration: &str,
+) -> rusqlite::Result<()> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let existing = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !existing.iter().any(|name| name == column) {
+        connection.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {declaration}"
+        ))?;
+    }
+    Ok(())
 }
 
 /// The probe cache lives beside the logs in the same database.
-pub fn load_probe_cache(connection: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, String)>> {
+pub fn load_probe_cache(
+    connection: &rusqlite::Connection,
+) -> rusqlite::Result<Vec<(String, String)>> {
     let mut statement = connection.prepare("SELECT provider, report FROM probe_cache")?;
     let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
     rows.collect()
@@ -457,10 +603,21 @@ mod tests {
             external_model: model.into(),
             status_code: status,
             final_provider: Some("p1".into()),
+            final_model: Some(format!("{model}-upstream")),
             attempts: 2,
             failover: true,
-            first_token_ms: Some(120),
-            duration_ms: 500,
+            input_tokens: Some(1_000),
+            output_tokens: Some(50),
+            cache_read_tokens: Some(400),
+            cache_creation_tokens: Some(20),
+            reasoning_tokens: Some(10),
+            latency_ms: Some(100),
+            first_token_ms: Some(100),
+            duration_ms: 600,
+            client: Some("opencode".into()),
+            session_id: Some("session-1".into()),
+            harness: Some("opencode".into()),
+            config_name: Some("default".into()),
             ..RequestRecord::default()
         }
     }
@@ -497,13 +654,73 @@ mod tests {
         let rows = store.recent(10, &LogFilter::default()).unwrap();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].failover);
+        assert_eq!(rows[0].final_model.as_deref(), Some("m1-upstream"));
+        assert_eq!(rows[0].input_tokens, Some(1_000));
+        assert_eq!(rows[0].output_tokens, Some(50));
+        assert_eq!(rows[0].cache_read_tokens, Some(400));
+        assert_eq!(rows[0].cache_creation_tokens, Some(20));
+        assert_eq!(rows[0].reasoning_tokens, Some(10));
+        assert_eq!(rows[0].harness.as_deref(), Some("opencode"));
+        assert_eq!(rows[0].config_name.as_deref(), Some("default"));
+        assert_eq!(rows[0].client.as_deref(), Some("opencode"));
+        assert_eq!(rows[0].generation_ms(), Some(500));
+        assert_eq!(rows[0].output_tokens_per_sec(), Some(100.0));
         let attempts = store.attempts("r1").unwrap();
         assert_eq!(attempts.len(), 2);
         let stats = store.stats_since(0).unwrap();
         assert_eq!(stats.total, 1);
         assert_eq!(stats.ok, 1);
         assert_eq!(stats.failover, 1);
-        assert_eq!(stats.avg_first_token_ms, Some(120.0));
+        assert_eq!(stats.avg_first_token_ms, Some(100.0));
+        assert_eq!(stats.output_tokens_per_sec, Some(100.0));
+        assert_eq!(stats.input_tokens, 1_000);
+        assert_eq!(stats.output_tokens, 50);
+        assert_eq!(stats.cache_read_tokens, 400);
+        assert_eq!(stats.cache_creation_tokens, 20);
+    }
+
+    #[test]
+    fn migrates_existing_request_tables_without_losing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.db");
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE requests (
+                    request_id TEXT PRIMARY KEY,
+                    started_at_ms INTEGER NOT NULL,
+                    protocol TEXT NOT NULL,
+                    external_model TEXT NOT NULL,
+                    stream INTEGER NOT NULL DEFAULT 0,
+                    status_code INTEGER NOT NULL DEFAULT 0,
+                    final_provider TEXT,
+                    final_model TEXT,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    failover INTEGER NOT NULL DEFAULT 0,
+                    input_tokens INTEGER,
+                    output_tokens INTEGER,
+                    cache_read_tokens INTEGER,
+                    cache_creation_tokens INTEGER,
+                    latency_ms INTEGER,
+                    first_token_ms INTEGER,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    error_message TEXT,
+                    client TEXT,
+                    session_id TEXT
+                );
+                INSERT INTO requests (request_id, started_at_ms, protocol, external_model)
+                VALUES ('old', 1000, 'chat', 'm1');",
+            )
+            .unwrap();
+        drop(connection);
+
+        let store = LogStore::open(&path).unwrap();
+        let rows = store.recent(10, &LogFilter::default()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].request_id, "old");
+        assert!(rows[0].reasoning_tokens.is_none());
+        assert!(rows[0].harness.is_none());
+        assert!(rows[0].config_name.is_none());
     }
 
     #[test]
@@ -514,9 +731,71 @@ mod tests {
         writer.request(&sample_request("r1", "m1", 200, 1000));
         writer.request(&sample_request("r2", "m2", 500, 2000));
         writer.flush();
-        assert_eq!(store.recent(10, &LogFilter { model: Some("m2".into()), ..LogFilter::default() }).unwrap().len(), 1);
-        assert_eq!(store.recent(10, &LogFilter { status: Some(500), ..LogFilter::default() }).unwrap()[0].request_id, "r2");
-        assert_eq!(store.recent(10, &LogFilter { failover_only: true, ..LogFilter::default() }).unwrap().len(), 2);
+        assert_eq!(
+            store
+                .recent(
+                    10,
+                    &LogFilter {
+                        model: Some("m2".into()),
+                        ..LogFilter::default()
+                    }
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .recent(
+                    10,
+                    &LogFilter {
+                        status: Some(500),
+                        ..LogFilter::default()
+                    }
+                )
+                .unwrap()[0]
+                .request_id,
+            "r2"
+        );
+        assert_eq!(
+            store
+                .recent(
+                    10,
+                    &LogFilter {
+                        failover_only: true,
+                        ..LogFilter::default()
+                    }
+                )
+                .unwrap()
+                .len(),
+            2
+        );
+        // "errors only" keeps status >= 400 (the 500 row here).
+        let errors = store
+            .recent(
+                10,
+                &LogFilter {
+                    min_status: Some(400),
+                    ..LogFilter::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].request_id, "r2");
+    }
+
+    #[test]
+    fn empty_stats_are_zeroed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LogStore::open(&dir.path().join("logs.db")).unwrap();
+        let stats = store.stats_since(0).unwrap();
+        assert_eq!(stats.total, 0);
+        assert_eq!(stats.ok, 0);
+        assert_eq!(stats.failover, 0);
+        assert_eq!(stats.avg_first_token_ms, None);
+        assert_eq!(stats.output_tokens_per_sec, None);
+        assert_eq!(stats.input_tokens, 0);
+        assert_eq!(stats.output_tokens, 0);
     }
 
     #[test]
@@ -529,6 +808,9 @@ mod tests {
         writer.flush();
         let removed = store.prune(3000).unwrap();
         assert_eq!(removed, 1);
-        assert_eq!(store.recent(10, &LogFilter::default()).unwrap()[0].request_id, "r2");
+        assert_eq!(
+            store.recent(10, &LogFilter::default()).unwrap()[0].request_id,
+            "r2"
+        );
     }
 }

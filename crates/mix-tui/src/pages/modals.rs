@@ -1,12 +1,21 @@
-//! Every popup in the app: the provider editor, the settings editor, the
-//! agent editor and the log-detail modal, all drawn over the page body.
+//! Every popup in the app: provider / model / target editors, the settings
+//! editor, the agent editor and the log-detail modal, all drawn over the page.
 
 use std::rc::Rc;
 
 use nsh_core::prelude::*;
 
-use crate::app::{Page, Ui};
+use crate::app::{Page, Pane, Ui};
+use crate::components;
+use crate::components::{Tone, badge};
 use crate::kit::{self, KitField, KitState};
+use crate::pages::agents;
+use crate::pages::settings::{ROW_COUNT as SETTING_COUNT, ROWS as SETTING_ROWS};
+
+/// The live save key for form footers, following the active key preset.
+fn save_hint(ui: &Rc<Ui>) -> String {
+    crate::keys::save_label(&ui.gateway.config.load().keys)
+}
 
 /// The stack of popups, topmost last in draw order.
 pub fn modal_root(ui: Rc<Ui>) -> impl IntoElement {
@@ -23,18 +32,27 @@ pub fn modal_root(ui: Rc<Ui>) -> impl IntoElement {
             for (index, field) in state.fields.iter().enumerate() {
                 body = body.child(kit::field(index, field.clone(), focus));
             }
-            let element = kit::modal(
+            return kit::modal(
                 state.title.clone(),
                 state.subtitle.clone(),
                 560.0,
                 body.child(kit::footer(state.error, state.hint.clone())),
-            );
-            return element.into_element();
+            )
+            .into_element();
         }
         if let Some((row, attempts)) = detail.get() {
             return detail_modal(row, attempts).into_element();
         }
         view().into_element()
+    })
+}
+
+/// The option chooser modal, when one is open over a form.
+pub fn chooser_root(ui: Rc<Ui>) -> impl IntoElement {
+    let chooser = ui.chooser;
+    dynamic(move || match chooser.get() {
+        Some(state) => kit::chooser_modal(state).into_element(),
+        None => view().into_element(),
     })
 }
 
@@ -44,19 +62,45 @@ pub fn detail_modal(
     attempts: Vec<mix_core::logstore::AttemptRecord>,
 ) -> impl IntoElement {
     let ok = row.status_code > 0 && row.status_code < 400;
+    let harness = match (
+        row.harness.as_deref(),
+        row.config_name.as_deref(),
+        row.client.as_deref(),
+    ) {
+        (Some(kind), Some(profile), _) => format!("{kind}/{profile}"),
+        (Some(kind), None, _) => kind.to_string(),
+        (None, _, Some(client)) => client.to_string(),
+        _ => "—".into(),
+    };
+    let route = format!(
+        "{}  →  {} / {}",
+        row.external_model,
+        row.final_provider.as_deref().unwrap_or("—"),
+        row.final_model.as_deref().unwrap_or("—")
+    );
+    let timing = format!(
+        "{} 总耗时 · {} 首字 · {} 生成 · {}",
+        crate::format::duration(row.duration_ms),
+        crate::format::optional_duration(row.first_token_ms),
+        crate::format::optional_duration(row.generation_ms()),
+        crate::format::rate(row.output_tokens_per_sec())
+    );
+    let tokens = format!(
+        "输入 {} · 输出 {} · 缓存读 {} · 缓存写 {}",
+        crate::format::optional_tokens(row.input_tokens),
+        crate::format::optional_tokens(row.output_tokens),
+        crate::format::optional_tokens(row.cache_read_tokens),
+        crate::format::optional_tokens(row.cache_creation_tokens)
+    );
     let mut body = view().flex_col().gap_2();
     body = body.child(
         view()
             .flex_row()
             .items_center()
             .gap_2()
-            .child(crate::app::badge(
+            .child(badge(
                 row.status_code.to_string(),
-                if ok {
-                    crate::app::BadgeTone::Good
-                } else {
-                    crate::app::BadgeTone::Warn
-                },
+                if ok { Tone::Good } else { Tone::Warn },
             ))
             .child(
                 text(row.external_model.clone())
@@ -72,13 +116,9 @@ pub fn detail_modal(
             .child(view().flex_1())
             .child(
                 text(format!(
-                    "{}ms · 首字 {} · {} 次尝试{}",
-                    row.duration_ms,
-                    row.first_token_ms
-                        .map(|ms| format!("{ms}ms"))
-                        .unwrap_or_else(|| "—".into()),
-                    row.attempts,
-                    if row.failover { " · 发生故障转移" } else { "" }
+                    "{} · {}",
+                    crate::format::duration(row.duration_ms),
+                    crate::format::rate(row.output_tokens_per_sec())
                 ))
                 .text_size(px(12.0))
                 .text_color(nsh_base::theme().muted_foreground),
@@ -86,20 +126,73 @@ pub fn detail_modal(
     );
     body = body.child(
         text(format!(
-            "{}  →  {} / {}",
-            row.request_id,
-            row.final_provider.clone().unwrap_or_else(|| "—".into()),
-            row.external_model
+            "{}  ·  {}",
+            crate::format::datetime(row.started_at_ms),
+            row.request_id
         ))
         .text_size(px(11.0))
         .text_color(nsh_base::theme().muted_foreground),
     );
+    body = body
+        .child(components::key_value(
+            "Harness",
+            text(harness).text_size(px(12.0)),
+        ))
+        .child(components::key_value(
+            "会话",
+            text(row.session_id.clone().unwrap_or_else(|| "—".into())).text_size(px(12.0)),
+        ))
+        .child(components::key_value(
+            "模型",
+            text(route).text_size(px(12.0)),
+        ))
+        .child(components::key_value(
+            "协议",
+            text(format!(
+                "{}{}",
+                row.protocol,
+                if row.stream {
+                    " · 流式"
+                } else {
+                    " · 非流式"
+                }
+            ))
+            .text_size(px(12.0)),
+        ))
+        .child(components::key_value(
+            "耗时",
+            text(timing).text_size(px(12.0)),
+        ))
+        .child(components::key_value(
+            "Tokens",
+            text(tokens).text_size(px(12.0)),
+        ));
+    if row.reasoning_tokens.is_some() {
+        body = body.child(components::key_value(
+            "推理 Tokens",
+            text(crate::format::optional_tokens(row.reasoning_tokens)).text_size(px(12.0)),
+        ));
+    }
+    body = body.child(components::key_value(
+        "尝试",
+        text(format!(
+            "{} 次{}",
+            row.attempts,
+            if row.failover {
+                " · 发生故障转移"
+            } else {
+                " · 无故障转移"
+            }
+        ))
+        .text_size(px(12.0)),
+    ));
     if let Some(error) = &row.error_message {
-        body = body.child(
-            text(error.clone())
+        body = body.child(components::key_value(
+            "错误",
+            text(error.chars().take(300).collect::<String>())
                 .text_size(px(12.0))
                 .text_color(nsh_base::theme().destructive),
-        );
+        ));
     }
     body = body.child(
         text("尝试记录")
@@ -116,64 +209,62 @@ pub fn detail_modal(
     }
     for attempt in &attempts {
         let succeeded = attempt.outcome == "ok"
-            || attempt.status_code.is_some_and(|code| code > 0 && code < 400);
-        body = body.child(
-            view()
-                .flex_col()
-                .gap_1()
-                .px_3()
-                .py_2()
-                .rounded(px(8.0))
-                .bg(nsh_base::theme().muted)
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(crate::app::badge(
-                            format!("#{}", attempt.attempt),
-                            if succeeded {
-                                crate::app::BadgeTone::Good
-                            } else {
-                                crate::app::BadgeTone::Warn
-                            },
-                        ))
-                        .child(
-                            text(format!("{} / {}", attempt.provider, attempt.model))
-                                .text_size(px(13.0))
-                                .text_color(nsh_base::theme().foreground),
-                        )
-                        .child(view().flex_1())
-                        .child(
-                            text(format!(
-                                "{} · {} · {}{}ms",
-                                attempt.status_code.unwrap_or(0),
-                                attempt.outcome,
-                                attempt
-                                    .first_token_ms
-                                    .map(|ms| format!("首字 {ms}ms/"))
-                                    .unwrap_or_default(),
-                                attempt.duration_ms
-                            ))
-                            .text_size(px(11.0))
-                            .text_color(nsh_base::theme().muted_foreground),
-                        ),
-                )
-                .child(
-                    text(
-                        attempt
-                            .error_message
-                            .clone()
-                            .unwrap_or_else(|| "—".into()),
+            || attempt
+                .status_code
+                .is_some_and(|code| code > 0 && code < 400);
+        let mut card = view()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .rounded(px(8.0))
+            .bg(nsh_base::theme().muted)
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(badge(
+                        format!("#{}", attempt.attempt),
+                        if succeeded { Tone::Good } else { Tone::Warn },
+                    ))
+                    .child(
+                        text(format!("{} / {}", attempt.provider, attempt.model))
+                            .text_size(px(13.0))
+                            .text_color(nsh_base::theme().foreground),
                     )
+                    .child(view().flex_1())
+                    .child(
+                        text(format!(
+                            "{} · {} · {}{}ms",
+                            attempt.status_code.unwrap_or(0),
+                            attempt.outcome,
+                            attempt
+                                .first_token_ms
+                                .map(|ms| format!("首字 {ms}ms/"))
+                                .unwrap_or_default(),
+                            attempt.duration_ms
+                        ))
+                        .text_size(px(11.0))
+                        .text_color(nsh_base::theme().muted_foreground),
+                    ),
+            )
+            .child(
+                text(attempt.error_message.clone().unwrap_or_else(|| "—".into()))
                     .text_size(px(11.0))
                     .text_color(if succeeded {
                         nsh_base::theme().muted_foreground
                     } else {
                         nsh_base::theme().destructive
                     }),
-                ),
-        );
+            );
+        if let Some(request) = &attempt.request_body {
+            card = card.child(io_block("请求参数", request));
+        }
+        if let Some(response) = &attempt.response_body {
+            card = card.child(io_block("响应参数", response));
+        }
+        body = body.child(card);
     }
     kit::modal(
         "请求详情".into(),
@@ -183,7 +274,73 @@ pub fn detail_modal(
     )
 }
 
-// --- Opening and driving the forms -----------------------------------------
+fn io_block(label: &'static str, body: &str) -> View {
+    let preview = body.chars().take(2000).collect::<String>();
+    let suffix = if body.chars().count() > 2000 {
+        "\n…（已截断显示，完整内容保存在日志数据库）"
+    } else {
+        ""
+    };
+    view()
+        .flex_col()
+        .gap_1()
+        .mt_1()
+        .child(
+            text(label)
+                .text_size(px(10.0))
+                .font_weight(nsh_core::element::FontWeight::MEDIUM)
+                .text_color(nsh_base::theme().primary),
+        )
+        .child(
+            text(format!("{preview}{suffix}"))
+                .text_size(px(10.0))
+                .text_color(nsh_base::theme().foreground),
+        )
+}
+
+// --- Which editor is open ----------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KitKind {
+    Provider,
+    Setting,
+    Agent,
+    Model,
+    Target,
+}
+
+#[derive(Clone, Debug)]
+enum ModelAction {
+    New,
+    Edit(String),
+}
+
+#[derive(Clone, Debug)]
+enum AgentAction {
+    New,
+    Edit(agents::HarnessRef),
+}
+
+#[derive(Clone, Debug)]
+struct TargetContext {
+    model: String,
+    index: Option<usize>,
+}
+
+thread_local! {
+    static KIT_KIND: std::cell::Cell<KitKind> = const { std::cell::Cell::new(KitKind::Provider) };
+    static PROVIDER_ORIGINAL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static SETTING_ROW: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static AGENT_ACTION: std::cell::RefCell<Option<AgentAction>> = const { std::cell::RefCell::new(None) };
+    static MODEL_ACTION: std::cell::RefCell<Option<ModelAction>> = const { std::cell::RefCell::new(None) };
+    static TARGET_CONTEXT: std::cell::RefCell<Option<TargetContext>> = const { std::cell::RefCell::new(None) };
+}
+
+fn set_kind(kind: KitKind) {
+    KIT_KIND.with(|slot| slot.set(kind));
+}
+
+// --- Providers --------------------------------------------------------------
 
 /// Open the provider editor over the selected provider.
 pub fn edit_provider(ui: &Rc<Ui>) {
@@ -195,13 +352,15 @@ pub fn edit_provider(ui: &Rc<Ui>) {
             .nth(index)
             .map(|(name, provider)| (name.clone(), provider.clone()))
     }) else {
+        ui.status.set("还没有供应商，按 a 新增".into());
         return;
     };
     let name_value = signal(name.clone());
     let base_value = signal(provider.base_url.clone());
     let key_value = signal(provider.api_key.clone());
-    // Remember what we are editing on the kit itself.
-    let state = KitState {
+    set_kind(KitKind::Provider);
+    PROVIDER_ORIGINAL.with(|slot| *slot.borrow_mut() = Some(name.clone()));
+    ui.kit.set(Some(KitState {
         title: format!("编辑供应商 · {name}"),
         subtitle: "名称唯一；Base URL 指向供应商的 OpenAI/Anthropic 兼容入口".into(),
         fields: vec![
@@ -222,240 +381,11 @@ pub fn edit_provider(ui: &Rc<Ui>) {
             },
         ],
         focus: signal(0),
-        hint: "Tab 切换字段 · Ctrl+S 保存 · Esc 取消 · 点击字段聚焦".into(),
-        error: signal(String::new()),
-    };
-    ui.kit.set(Some(state));
-    PROVIDER_ORIGINAL.with(|slot| *slot.borrow_mut() = Some(name));
-    ui.status.set("编辑供应商：Tab 切换字段，Enter 保存，Esc 取消".into());
-}
-
-thread_local! {
-    static PROVIDER_ORIGINAL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-    static SETTING_ROW: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static AGENT_KIND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-pub const AGENT_KINDS: [mix_core::takeover::AgentKind; 4] = [
-    mix_core::takeover::AgentKind::Codex,
-    mix_core::takeover::AgentKind::Claude,
-    mix_core::takeover::AgentKind::Opencode,
-    mix_core::takeover::AgentKind::Dsh,
-];
-
-/// The editable settings, in display order.
-pub const SETTING_ROWS: &[(&str, &str, &str)] = &[
-    ("监听地址", "设置 · 服务", "HTTP 服务的地址，例如 127.0.0.1:15722"),
-    ("流式首字节超时", "设置 · 服务", "上游迟迟不返回第一个数据块时放弃（毫秒）"),
-    ("流式空闲超时", "设置 · 服务", "流式传输中两个数据块之间的最长间隔（毫秒）"),
-    ("非流式超时", "设置 · 服务", "非流式请求的整体超时（毫秒）"),
-    ("最多尝试次数", "设置 · 故障转移", "一次请求最多尝试几个供应商目标（0：整条链路都试）"),
-    ("熔断：连续失败次数", "设置 · 故障转移", "连续失败多少次后暂时熔断该供应商"),
-    ("熔断：错误率", "设置 · 故障转移", "统计窗口内错误率超过它时熔断（0–1）"),
-    ("熔断：冷却秒数", "设置 · 故障转移", "熔断后多久再试一次（秒）"),
-    ("按键预设", "设置 · 界面", "传统模式用方向键，Vim 模式用 hjkl"),
-    ("日志保留天数", "设置 · 日志", "超过天数的请求日志会在启动时清理（0：永不清理）"),
-];
-
-/// Open the text form for a numeric/string setting.
-pub fn edit_setting(ui: &Rc<Ui>) {
-    let index = ui
-        .selected_index(Page::Settings)
-        .min(SETTING_ROWS.len() - 1);
-    let (label, group, help) = SETTING_ROWS[index];
-    SETTING_ROW.with(|slot| slot.set(index));
-    let config = ui.draft.with(|d| d.config.clone());
-    let value = setting_value(index, &config);
-    // The key preset is a choice, not text.
-    if index == 8 {
-        let choice = signal(match config.keys.preset {
-            mix_core::config::KeyPreset::Traditional => 0,
-            mix_core::config::KeyPreset::Vim => 1,
-        });
-        ui.kit.set(Some(KitState {
-            title: label.into(),
-            subtitle: help.into(),
-            fields: vec![KitField::Select {
-                label: "预设".into(),
-                options: vec!["traditional（方向键）".into(), "vim（hjkl）".into()],
-                index: choice,
-            }],
-            focus: signal(0),
-            hint: "←→ 或点击选择 · Ctrl+S 保存 · Esc 取消".into(),
-            error: signal(String::new()),
-        }));
-        ui.status.set(format!("{group} · {label}：←→ 选择，Enter 保存，Esc 取消"));
-        return;
-    }
-    ui.kit.set(Some(KitState {
-        title: label.into(),
-        subtitle: format!("{group} · {help}"),
-        fields: vec![KitField::Text {
-            label: label.into(),
-            value: signal(value),
-            placeholder: String::new(),
-        }],
-        focus: signal(0),
-        hint: "Ctrl+S 保存 · Esc 取消".into(),
+        hint: format!("Tab 切换字段 · Enter / {} 保存 · Esc 取消", save_hint(ui)),
         error: signal(String::new()),
     }));
-    ui.status.set(format!("{group} · {label}：Enter 保存，Esc 取消"));
-}
-
-fn setting_value(index: usize, config: &mix_core::config::Config) -> String {
-    match index {
-        0 => config.server.listen.clone(),
-        1 => config.server.stream_first_byte_timeout_ms.to_string(),
-        2 => config.server.stream_idle_timeout_ms.to_string(),
-        3 => config.server.non_stream_timeout_ms.to_string(),
-        4 => config.failover.max_attempts.to_string(),
-        5 => config.failover.circuit_failure_threshold.to_string(),
-        6 => format!("{:.2}", config.failover.circuit_error_rate),
-        7 => config.failover.circuit_cooldown_secs.to_string(),
-        8 => match config.keys.preset {
-            mix_core::config::KeyPreset::Traditional => "traditional".into(),
-            mix_core::config::KeyPreset::Vim => "vim".into(),
-        },
-        _ => config.server.log_retention_days.to_string(),
-    }
-}
-
-/// Apply a numeric/string setting; error text on failure.
-pub fn apply_setting(
-    index: usize,
-    text: &str,
-    config: &mut mix_core::config::Config,
-) -> Result<(), String> {
-    let text = text.trim();
-    let number = |minimum: u64| -> Result<u64, String> {
-        let value: u64 = text
-            .parse()
-            .map_err(|_| format!("需要一个不小于 {minimum} 的整数"))?;
-        if value < minimum {
-            return Err(format!("需要一个不小于 {minimum} 的整数"));
-        }
-        Ok(value)
-    };
-    match index {
-        0 => {
-            let (host, port) = text
-                .rsplit_once(':')
-                .ok_or_else(|| "格式应为 host:port，例如 127.0.0.1:15722".to_string())?;
-            port.parse::<u16>()
-                .map_err(|_| format!("端口 {port} 不是 0–65535 的数字"))?;
-            if host.is_empty() {
-                return Err("主机部分不能为空".into());
-            }
-            config.server.listen = text.to_string();
-        }
-        1 => config.server.stream_first_byte_timeout_ms = number(1)?,
-        2 => config.server.stream_idle_timeout_ms = number(1)?,
-        3 => config.server.non_stream_timeout_ms = number(1)?,
-        4 => config.failover.max_attempts = number(0)? as usize,
-        5 => config.failover.circuit_failure_threshold = number(1)? as u32,
-        6 => {
-            let value: f64 = text
-                .parse()
-                .map_err(|_| "错误率需要是 0 到 1 之间的小数".to_string())?;
-            if !(0.0..=1.0).contains(&value) {
-                return Err("错误率需要是 0 到 1 之间的小数".into());
-            }
-            config.failover.circuit_error_rate = value;
-        }
-        7 => config.failover.circuit_cooldown_secs = number(0)?,
-        8 => {
-            config.keys.preset = if text.starts_with("vim") {
-                mix_core::config::KeyPreset::Vim
-            } else {
-                mix_core::config::KeyPreset::Traditional
-            }
-        }
-        _ => config.server.log_retention_days = number(0)?,
-    }
-    Ok(())
-}
-
-/// Open the agent form: on/off switch, multi-select mapped models and roles.
-pub fn edit_agent(ui: &Rc<Ui>) {
-    let kind_index = ui
-        .selected_index(Page::Agents)
-        .min(AGENT_KINDS.len() - 1);
-    let kind = AGENT_KINDS[kind_index];
-    AGENT_KIND.with(|slot| slot.set(kind_index));
-    let config = ui.draft.with(|d| d.config.clone());
-    let agent = agent_of(kind, &config);
-    let model_names: Vec<String> = config.mapped_models.keys().cloned().collect();
-    if model_names.is_empty() {
-        ui.status
-            .set("还没有映射模型：先在「映射模型」页创建，再回来给 Agent 选择".into());
-        return;
-    }
-    let enabled = signal(agent.enabled);
-    let mut fields = vec![KitField::Toggle {
-        label: "开启代理（接管该 Agent 的配置）".into(),
-        on: enabled,
-    }];
-    // Every mapped model is a row with a checkbox; ↑↓ moves, space toggles.
-    for model in &model_names {
-        let on = signal(agent.mapped_models.contains(model));
-        fields.push(KitField::Toggle {
-            label: format!("暴露 {model}"),
-            on,
-        });
-    }
-    let role_names: &[&str] = match kind {
-        mix_core::takeover::AgentKind::Claude => &["sonnet", "opus", "fable", "haiku"],
-        _ => &["default"],
-    };
-    for role in role_names {
-        let current = agent
-            .roles
-            .get(*role)
-            .and_then(|model| model_names.iter().position(|name| name == model))
-            .unwrap_or(0);
-        fields.push(KitField::Select {
-            label: format!("{role} 角色 → 映射模型"),
-            options: model_names.clone(),
-            index: signal(current),
-        });
-    }
-    ui.kit.set(Some(KitState {
-        title: format!("编辑 Agent · {}", kind.key()),
-        subtitle: "选择要暴露的映射模型，并为每个内置角色指定模型".into(),
-        fields,
-        focus: signal(0),
-        hint: "↑↓ 移动 · Space 开关 · ←→ 切角色模型 · Ctrl+S 保存 · Esc 取消".into(),
-        error: signal(String::new()),
-    }));
-}
-
-fn agent_of(
-    kind: mix_core::takeover::AgentKind,
-    config: &mix_core::config::Config,
-) -> &mix_core::config::AgentConfig {
-    match kind {
-        mix_core::takeover::AgentKind::Codex => &config.agents.codex,
-        mix_core::takeover::AgentKind::Claude => &config.agents.claude,
-        mix_core::takeover::AgentKind::Opencode => &config.agents.opencode,
-        mix_core::takeover::AgentKind::Dsh => &config.agents.dsh,
-    }
-}
-
-/// Commit the open form into the draft. `Enter` from anywhere calls this;
-/// it returns true when the form closed.
-pub fn commit(ui: &Rc<Ui>) -> bool {
-    let Some(state) = ui.kit.get() else {
-        return false;
-    };
-    match ui.page.get() {
-        Page::Providers => commit_provider(ui, state),
-        Page::Settings => commit_setting(ui, state),
-        Page::Agents => commit_agent(ui, state),
-        _ => {
-            ui.kit.set(None);
-            false
-        }
-    }
+    ui.status
+        .set("编辑供应商：Tab 切换字段，Enter 保存，Esc 取消".into());
 }
 
 fn commit_provider(ui: &Rc<Ui>, state: KitState) -> bool {
@@ -475,132 +405,945 @@ fn commit_provider(ui: &Rc<Ui>, state: KitState) -> bool {
     let old_name = PROVIDER_ORIGINAL
         .with(|slot| slot.borrow().clone())
         .unwrap_or_default();
+    let clash = ui
+        .draft
+        .with(|draft| draft.config.providers.contains_key(&new_name) && new_name != old_name);
+    if clash {
+        state.error.set(format!("供应商 {new_name} 已存在"));
+        return false;
+    }
     ui.draft.update(|draft| {
         if let Some(mut provider) = draft.config.providers.remove(&old_name) {
             provider.base_url = base;
             provider.api_key = key;
             draft.config.providers.insert(new_name.clone(), provider);
         }
+        if new_name != old_name {
+            for model in draft.config.mapped_models.values_mut() {
+                for target in &mut model.targets {
+                    if target.provider == old_name {
+                        target.provider = new_name.clone();
+                    }
+                }
+            }
+        }
         draft.dirty = true;
     });
-    ui.kit.set(None);
+    let index = ui.draft.with(|draft| {
+        draft
+            .config
+            .providers
+            .keys()
+            .position(|name| name == &new_name)
+    });
+    if let Some(index) = index {
+        ui.select(Page::Providers, index);
+    }
+    close_form(ui);
     ui.status
         .set(format!("{new_name} 已修改，按保存键写入配置"));
     true
 }
 
-fn commit_setting(ui: &Rc<Ui>, state: KitState) -> bool {
-    let index = SETTING_ROW.with(|slot| slot.get());
-    let mut config = ui.draft.with(|draft| draft.config.clone());
-    if let Some(KitField::Select { options, index: choice, .. }) = state.fields.first() {
-        let text = options
-            .get(choice.get())
+// --- Mapped models ----------------------------------------------------------
+
+/// Open the editor for the selected mapped model.
+pub fn edit_model(ui: &Rc<Ui>) {
+    let index = ui.selected_index(Page::Models);
+    let Some((name, model)) = ui.draft.with(|d| {
+        d.config
+            .mapped_models
+            .iter()
+            .nth(index)
+            .map(|(name, model)| (name.clone(), model.clone()))
+    }) else {
+        ui.status.set("还没有映射模型，按 a 新增".into());
+        return;
+    };
+    set_kind(KitKind::Model);
+    MODEL_ACTION.with(|slot| *slot.borrow_mut() = Some(ModelAction::Edit(name.clone())));
+    ui.kit.set(Some(model_form(
+        format!("编辑映射模型 · {name}"),
+        name,
+        model
+            .context_window
+            .map(|value| value.to_string())
+            .unwrap_or_default(),
+        model.request_script.clone().unwrap_or_default(),
+        model.response_script.clone().unwrap_or_default(),
+        save_hint(ui),
+    )));
+    ui.status
+        .set("编辑映射模型：Tab 切换字段，Enter 保存，Esc 取消".into());
+}
+
+/// Create a mapped model; its target chain is added from the detail panel.
+pub fn add_model(ui: &Rc<Ui>) {
+    if ui.kit.with(|kit| kit.is_some()) {
+        return;
+    }
+    let next = ui.draft.with(|draft| {
+        let mut index = draft.config.mapped_models.len() + 1;
+        let mut name = format!("model{index}");
+        while draft.config.mapped_models.contains_key(&name) {
+            index += 1;
+            name = format!("model{index}");
+        }
+        name
+    });
+    set_kind(KitKind::Model);
+    MODEL_ACTION.with(|slot| *slot.borrow_mut() = Some(ModelAction::New));
+    ui.kit.set(Some(model_form(
+        "新增映射模型".into(),
+        next,
+        String::new(),
+        String::new(),
+        String::new(),
+        save_hint(ui),
+    )));
+    ui.status
+        .set("新增映射模型：填好名称后 Enter 保存，再从详情面板加目标".into());
+}
+
+fn model_form(
+    title: String,
+    name: String,
+    context: String,
+    request_script: String,
+    response_script: String,
+    save_key: String,
+) -> KitState {
+    KitState {
+        title,
+        subtitle: "对外暴露的模型名；供应商模型目标在右侧详情面板添加".into(),
+        fields: vec![
+            KitField::Text {
+                label: "对外模型名".into(),
+                value: signal(name),
+                placeholder: "deepseek-v4.1-flash".into(),
+            },
+            KitField::Text {
+                label: "上下文窗口".into(),
+                value: signal(context),
+                placeholder: "可选，例如 128000".into(),
+            },
+            KitField::Text {
+                label: "Req 请求拦截脚本".into(),
+                value: signal(request_script),
+                placeholder: "请求发出前执行，true 跳过当前目标；可用 request[\"字段\"]".into(),
+            },
+            KitField::Text {
+                label: "Res 响应拦截脚本".into(),
+                value: signal(response_script),
+                placeholder: "请求返回后执行，true 触发故障转移".into(),
+            },
+        ],
+        focus: signal(0),
+        hint: format!("Tab 切换字段 · Enter / {save_key} 保存 · Esc 取消"),
+        error: signal(String::new()),
+    }
+}
+
+fn commit_model(ui: &Rc<Ui>, state: KitState) -> bool {
+    let Some(action) = MODEL_ACTION.with(|slot| slot.borrow().clone()) else {
+        return false;
+    };
+    let text_of = |index: usize| -> String {
+        match state.fields.get(index) {
+            Some(KitField::Text { value, .. }) => value.get().trim().to_string(),
+            _ => String::new(),
+        }
+    };
+    let name = text_of(0);
+    if name.is_empty() {
+        state.error.set("对外模型名不能为空".into());
+        return false;
+    }
+    let context_text = text_of(1);
+    let context = if context_text.is_empty() {
+        None
+    } else {
+        match context_text.parse::<u64>() {
+            Ok(value) => Some(value),
+            Err(_) => {
+                state.error.set("上下文窗口需要是整数".into());
+                return false;
+            }
+        }
+    };
+    let request_text = text_of(2);
+    let request_script = (!request_text.is_empty()).then_some(request_text);
+    let response_text = text_of(3);
+    let response_script = (!response_text.is_empty()).then_some(response_text);
+    let old_name = match &action {
+        ModelAction::New => None,
+        ModelAction::Edit(old) => Some(old.clone()),
+    };
+    if let Some(old) = &old_name
+        && old != &name
+        && ui
+            .draft
+            .with(|draft| draft.config.mapped_models.contains_key(&name))
+    {
+        state.error.set(format!("映射模型 {name} 已存在"));
+        return false;
+    }
+    ui.draft.update(|draft| {
+        let mut model = match &old_name {
+            Some(old) => draft.config.mapped_models.remove(old).unwrap_or_default(),
+            None => mix_core::config::MappedModel::default(),
+        };
+        model.context_window = context;
+        model.request_script = request_script.clone();
+        model.response_script = response_script.clone();
+        draft.config.mapped_models.insert(name.clone(), model);
+        if let Some(old) = &old_name
+            && old != &name
+        {
+            for (_, configs) in draft.config.agents.iter_mut() {
+                for profile in &mut configs.configs {
+                    for model in profile.mapped_models.iter_mut() {
+                        if model == old {
+                            *model = name.clone();
+                        }
+                    }
+                    for model in profile.roles.values_mut() {
+                        if model == old {
+                            *model = name.clone();
+                        }
+                    }
+                }
+            }
+            draft.chain_cursor.remove(old);
+        }
+        draft.dirty = true;
+    });
+    let index = ui.draft.with(|draft| {
+        draft
+            .config
+            .mapped_models
+            .keys()
+            .position(|key| key == &name)
+    });
+    if let Some(index) = index {
+        ui.select(Page::Models, index);
+    }
+    close_form(ui);
+    ui.status.set(format!("{name} 已修改，按保存键写入配置"));
+    true
+}
+
+// --- Targets ----------------------------------------------------------------
+
+fn target_options(
+    config: &mix_core::config::Config,
+) -> (Vec<String>, Vec<mix_core::config::Target>) {
+    let mut labels = Vec::new();
+    let mut targets = Vec::new();
+    for (provider_name, provider) in &config.providers {
+        for model in &provider.models {
+            labels.push(format!("{provider_name} / {}", model.id));
+            targets.push(mix_core::config::Target {
+                provider: provider_name.clone(),
+                model: model.id.clone(),
+                ..Default::default()
+            });
+        }
+    }
+    (labels, targets)
+}
+
+/// Edit the target row under the cursor.
+pub fn edit_target(ui: &Rc<Ui>) {
+    let index = ui.selected_index(Page::Models);
+    let Some((name, target, cursor)) = ui.draft.with(|draft| {
+        let name = draft.config.mapped_models.keys().nth(index)?.clone();
+        let model = draft.config.mapped_models.get(&name)?;
+        let cursor = draft.chain_cursor.get(&name).copied().unwrap_or(0);
+        let target = model.targets.get(cursor)?.clone();
+        Some((name, target, cursor))
+    }) else {
+        ui.status.set("先把详情面板的光标放到一个目标上".into());
+        return;
+    };
+    let config = ui.draft.with(|draft| draft.config.clone());
+    let (mut options, _) = target_options(&config);
+    let current_label = format!("{} / {}", target.provider, target.model);
+    let choice = if let Some(position) = options.iter().position(|option| option == &current_label)
+    {
+        position
+    } else {
+        options.insert(0, current_label);
+        0
+    };
+    set_kind(KitKind::Target);
+    TARGET_CONTEXT.with(|slot| {
+        *slot.borrow_mut() = Some(TargetContext {
+            model: name.clone(),
+            index: Some(cursor),
+        })
+    });
+    ui.kit.set(Some(KitState {
+        title: format!("编辑目标 · {name}"),
+        subtitle: "从已探测的供应商模型中选择；协议能力随供应商模型走".into(),
+        fields: vec![
+            KitField::Select {
+                label: "供应商模型".into(),
+                options,
+                index: signal(choice),
+            },
+            KitField::Toggle {
+                label: "故障时记录详细出入参".into(),
+                on: signal(target.log_io_on_failure),
+            },
+        ],
+        focus: signal(0),
+        hint: format!("Enter 打开选择 · ←→ 快速切换 · Tab 切字段 · {} 保存 · Esc 取消", save_hint(ui)),
+        error: signal(String::new()),
+    }));
+}
+
+/// Append a provider model to the selected mapped model's failover chain.
+pub fn add_target(ui: &Rc<Ui>) {
+    if ui.kit.with(|kit| kit.is_some()) {
+        return;
+    }
+    let index = ui.selected_index(Page::Models);
+    let Some(name) = ui
+        .draft
+        .with(|draft| draft.config.mapped_models.keys().nth(index).cloned())
+    else {
+        ui.status.set("先选中一个映射模型".into());
+        return;
+    };
+    let config = ui.draft.with(|draft| draft.config.clone());
+    let (options, _) = target_options(&config);
+    if options.is_empty() {
+        ui.status
+            .set("没有可选的供应商模型：先到供应商页按 r 探测".into());
+        return;
+    }
+    set_kind(KitKind::Target);
+    TARGET_CONTEXT.with(|slot| {
+        *slot.borrow_mut() = Some(TargetContext {
+            model: name.clone(),
+            index: None,
+        })
+    });
+    ui.kit.set(Some(KitState {
+        title: format!("新增目标 · {name}"),
+        subtitle: "从已探测的供应商模型中选择；顺序就是故障转移顺序".into(),
+        fields: vec![
+            KitField::Select {
+                label: "供应商模型".into(),
+                options,
+                index: signal(0),
+            },
+            KitField::Toggle {
+                label: "故障时记录详细出入参".into(),
+                on: signal(false),
+            },
+        ],
+        focus: signal(0),
+        hint: format!("Enter 打开选择 · ←→ 快速切换 · Tab 切字段 · {} 保存 · Esc 取消", save_hint(ui)),
+        error: signal(String::new()),
+    }));
+}
+
+/// Remove the target row under the cursor.
+pub fn delete_target(ui: &Rc<Ui>) {
+    let index = ui.selected_index(Page::Models);
+    let Some((name, len)) = ui.draft.with(|draft| {
+        let name = draft.config.mapped_models.keys().nth(index)?.clone();
+        let len = draft.config.mapped_models.get(&name)?.targets.len();
+        Some((name, len))
+    }) else {
+        return;
+    };
+    if len == 0 {
+        ui.status.set("当前映射模型没有目标可删除".into());
+        return;
+    }
+    let cursor = crate::pages::chain_cursor(ui, &name).min(len - 1);
+    let removed = ui.draft.with(|draft| {
+        draft
+            .config
+            .mapped_models
+            .get(&name)
+            .and_then(|model| model.targets.get(cursor))
             .cloned()
-            .unwrap_or_else(|| "traditional".into());
-        if let Err(error) = apply_setting(index, &text, &mut config) {
-            state.error.set(error);
-            return false;
+    });
+    ui.draft.update(|draft| {
+        if let Some(model) = draft.config.mapped_models.get_mut(&name)
+            && cursor < model.targets.len()
+        {
+            model.targets.remove(cursor);
         }
-    } else if let Some(KitField::Text { value, .. }) = state.fields.first() {
-        if let Err(error) = apply_setting(index, &value.get(), &mut config) {
-            state.error.set(error);
-            return false;
+        let next = cursor.min(len.saturating_sub(2));
+        draft.chain_cursor.insert(name.clone(), next);
+        draft.dirty = true;
+    });
+    ui.status.set(format!(
+        "已从 {name} 删除目标 {}（按保存键写入配置）",
+        removed
+            .map(|target| format!("{} / {} ", target.provider, target.model))
+            .unwrap_or_default(),
+    ));
+}
+
+fn commit_target(ui: &Rc<Ui>, state: KitState) -> bool {
+    let Some(context) = TARGET_CONTEXT.with(|slot| slot.borrow().clone()) else {
+        return false;
+    };
+    let selected = match state.fields.first() {
+        Some(KitField::Select { options, index, .. }) => {
+            options.get(index.get()).cloned().unwrap_or_default()
         }
+        _ => String::new(),
+    };
+    let Some((provider, model)) = selected.split_once(" / ") else {
+        state.error.set("先选择一个供应商模型".into());
+        return false;
+    };
+    let log_io_on_failure = matches!(
+        state.fields.get(1),
+        Some(KitField::Toggle { on, .. }) if on.get()
+    );
+    let target = mix_core::config::Target {
+        provider: provider.to_string(),
+        model: model.to_string(),
+        log_io_on_failure,
+    };
+    let mut next_cursor = 0;
+    ui.draft.update(|draft| {
+        if let Some(mapped) = draft.config.mapped_models.get_mut(&context.model) {
+            match context.index {
+                Some(index) if index < mapped.targets.len() => {
+                    mapped.targets[index] = target;
+                    next_cursor = index;
+                }
+                _ => {
+                    mapped.targets.push(target);
+                    next_cursor = mapped.targets.len().saturating_sub(1);
+                }
+            }
+        }
+        draft
+            .chain_cursor
+            .insert(context.model.clone(), next_cursor);
+        draft.dirty = true;
+    });
+    close_form(ui);
+    ui.status
+        .set(format!("{} 目标已更新，按保存键写入配置", context.model));
+    true
+}
+
+// --- Settings ---------------------------------------------------------------
+
+/// Open the text form for the selected setting.
+pub fn edit_setting(ui: &Rc<Ui>) {
+    let index = ui.selected_index(Page::Settings).min(SETTING_COUNT - 1);
+    let row = SETTING_ROWS[index];
+    SETTING_ROW.with(|slot| slot.set(index));
+    set_kind(KitKind::Setting);
+    let config = ui.draft.with(|draft| draft.config.clone());
+    let value = row.value(&config);
+    if row == crate::pages::settings::SettingRow::KeyPreset {
+        let choice = signal(match config.keys.preset {
+            mix_core::config::KeyPreset::Traditional => 0,
+            mix_core::config::KeyPreset::Vim => 1,
+        });
+        ui.kit.set(Some(KitState {
+            title: row.label().into(),
+            subtitle: format!("{} · {}", row.group(), row.help()),
+            fields: vec![KitField::Select {
+                label: "预设".into(),
+                options: vec!["traditional（方向键）".into(), "vim（hjkl）".into()],
+                index: choice,
+            }],
+            focus: signal(0),
+            hint: format!("Enter 打开选择 · ←→ 快速切换 · {} 保存 · Esc 取消", save_hint(ui)),
+            error: signal(String::new()),
+        }));
+        return;
+    }
+    ui.kit.set(Some(KitState {
+        title: row.label().into(),
+        subtitle: format!("{} · {}", row.group(), row.help()),
+        fields: vec![KitField::Text {
+            label: row.label().into(),
+            value: signal(value),
+            placeholder: String::new(),
+        }],
+        focus: signal(0),
+        hint: format!("Enter / {} 保存 · Esc 取消", save_hint(ui)),
+        error: signal(String::new()),
+    }));
+}
+
+fn commit_setting(ui: &Rc<Ui>, state: KitState) -> bool {
+    let index = SETTING_ROW.with(|slot| slot.get()).min(SETTING_COUNT - 1);
+    let row = SETTING_ROWS[index];
+    let text_value = match state.fields.first() {
+        Some(KitField::Select { index, .. }) => {
+            if index.get() == 1 {
+                "vim".to_string()
+            } else {
+                "traditional".to_string()
+            }
+        }
+        Some(KitField::Text { value, .. }) => value.get(),
+        _ => String::new(),
+    };
+    let mut config = ui.draft.with(|draft| draft.config.clone());
+    if let Err(error) = row.apply(&mut config, &text_value) {
+        state.error.set(error);
+        return false;
     }
     ui.draft.update(|draft| {
         draft.config = config;
         draft.dirty = true;
     });
-    ui.kit.set(None);
-    ui.status.set(format!(
-        "{} 已修改，按保存键写入配置",
-        SETTING_ROWS[index.min(SETTING_ROWS.len() - 1)].0
-    ));
+    close_form(ui);
+    ui.status
+        .set(format!("{} 已修改，按保存键写入配置", row.label()));
     true
 }
 
+// --- Harness profiles -------------------------------------------------------
+
+fn agent_roles(kind: mix_core::takeover::AgentKind) -> &'static [&'static str] {
+    kind.roles()
+}
+
+fn status_index(status: mix_core::config::HarnessStatus) -> usize {
+    match status {
+        mix_core::config::HarnessStatus::Off => 0,
+        mix_core::config::HarnessStatus::Http => 1,
+        mix_core::config::HarnessStatus::Takeover => 2,
+    }
+}
+
+fn status_from_index(index: usize) -> mix_core::config::HarnessStatus {
+    match index {
+        1 => mix_core::config::HarnessStatus::Http,
+        2 => mix_core::config::HarnessStatus::Takeover,
+        _ => mix_core::config::HarnessStatus::Off,
+    }
+}
+
+/// Create a new named profile for one of the four harness kinds.
+pub fn add_agent(ui: &Rc<Ui>) {
+    if ui.kit.with(|kit| kit.is_some()) {
+        return;
+    }
+    let config = ui.draft.with(|draft| draft.config.clone());
+    let default_name = {
+        let mut index = 1;
+        loop {
+            let name = format!("config{index}");
+            if !agents::refs(&config).iter().any(|item| item.name == name) {
+                break name;
+            }
+            index += 1;
+        }
+    };
+    AGENT_ACTION.with(|slot| *slot.borrow_mut() = Some(AgentAction::New));
+    set_kind(KitKind::Agent);
+    ui.kit.set(Some(KitState {
+        title: "新增 Harness 配置".into(),
+        subtitle: "同一个 Harness 可以有多套命名配置；配置名会进入 HTTP 路径".into(),
+        fields: vec![
+            KitField::Select {
+                label: "Harness".into(),
+                options: mix_core::takeover::AgentKind::all()
+                    .map(|kind| kind.key().to_string())
+                    .collect(),
+                index: signal(0),
+            },
+            KitField::Text {
+                label: "配置名（ASCII）".into(),
+                value: signal(default_name),
+                placeholder: "work".into(),
+            },
+        ],
+        focus: signal(0),
+        hint: format!("Tab 切字段 · Enter 打开选择 · ←→ 快速切换 · {} 保存 · Esc 取消", save_hint(ui)),
+        error: signal(String::new()),
+    }));
+}
+
+/// Edit the selected harness profile.
+pub fn edit_agent(ui: &Rc<Ui>) {
+    let Some((selected, agent)) = agents::selected(ui) else {
+        ui.status.set("先按 a 新增一套 Harness 配置".into());
+        return;
+    };
+    let config = ui.draft.with(|draft| draft.config.clone());
+    let model_names: Vec<String> = config.mapped_models.keys().cloned().collect();
+    AGENT_ACTION.with(|slot| *slot.borrow_mut() = Some(AgentAction::Edit(selected.clone())));
+    set_kind(KitKind::Agent);
+    let status_options = if selected.kind.supports_takeover() {
+        vec!["关闭".into(), "仅提供 HTTP".into(), "接管".into()]
+    } else {
+        vec!["关闭".into(), "仅提供 HTTP".into()]
+    };
+    let named = agents::has_named_roles(selected.kind);
+    let mut fields = vec![KitField::Select {
+        label: "状态".into(),
+        options: status_options,
+        index: signal(status_index(agent.status)),
+    }];
+    if named {
+        // Fixed, pre-defined role names: only the mapped model is chosen.
+        for role in agent_roles(selected.kind) {
+            let mut options = vec!["不映射".to_string()];
+            options.extend(model_names.clone());
+            let current = agent
+                .roles
+                .get(*role)
+                .and_then(|model| model_names.iter().position(|name| name == model))
+                .map(|index| index + 1)
+                .unwrap_or(0);
+            fields.push(KitField::Select {
+                label: agents::role_label(role),
+                options,
+                index: signal(current),
+            });
+        }
+    } else {
+        let selected_models: std::collections::BTreeSet<String> =
+            agent.mapped_models.iter().cloned().collect();
+        fields.push(KitField::MultiSelect {
+            label: "映射模型".into(),
+            options: model_names.clone(),
+            selected: signal(selected_models),
+        });
+    }
+    ui.kit.set(Some(KitState {
+        title: format!(
+            "编辑 Harness · {} {}",
+            agents::icon(selected.kind),
+            selected.name
+        ),
+        subtitle: if named {
+            "角色名由 Harness 预定义；为每个角色选择一个映射模型，不映射的角色不会暴露".into()
+        } else {
+            "关闭不提供 HTTP；仅 HTTP 只开放路径；接管同时覆盖 Harness 默认配置".into()
+        },
+        fields,
+        focus: signal(0),
+        hint: if named {
+            format!(
+                "Enter 打开选择 · ←→ 快速切换 · Tab 切字段 · {} 保存 · Esc 取消",
+                save_hint(ui)
+            )
+        } else {
+            format!(
+                "Tab 切字段 · Enter / Space 选择映射模型 · ←→ 切换状态 · {} 保存 · Esc 取消",
+                save_hint(ui)
+            )
+        },
+        error: signal(String::new()),
+    }));
+}
+
+fn valid_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 fn commit_agent(ui: &Rc<Ui>, state: KitState) -> bool {
-    let kind_index = AGENT_KIND.with(|slot| slot.get());
-    let kind = AGENT_KINDS[kind_index.min(AGENT_KINDS.len() - 1)];
-    let mut enabled = false;
-    let mut models = Vec::new();
+    let Some(action) = AGENT_ACTION.with(|slot| slot.borrow().clone()) else {
+        return false;
+    };
+    if matches!(action, AgentAction::New) {
+        let kind = match state.fields.first() {
+            Some(KitField::Select { options, index, .. }) => options
+                .get(index.get())
+                .and_then(|name| mix_core::takeover::AgentKind::from_key(name))
+                .unwrap_or(mix_core::takeover::AgentKind::Codex),
+            _ => mix_core::takeover::AgentKind::Codex,
+        };
+        let name = match state.fields.get(1) {
+            Some(KitField::Text { value, .. }) => value.get().trim().to_string(),
+            _ => String::new(),
+        };
+        if !valid_profile_name(&name) {
+            state
+                .error
+                .set("配置名只能包含 ASCII 字母、数字、-、_、.".into());
+            return false;
+        }
+        let duplicate = ui
+            .draft
+            .with(|draft| agents::profile(&draft.config, kind, &name).is_some());
+        if duplicate {
+            state
+                .error
+                .set(format!("{} 配置 {name} 已存在", kind.key()));
+            return false;
+        }
+        ui.draft.update(|draft| {
+            agents::configs_mut(kind, &mut draft.config).configs.push(
+                mix_core::config::AgentConfig {
+                    name: name.clone(),
+                    status: mix_core::config::HarnessStatus::Off,
+                    ..Default::default()
+                },
+            );
+            draft.dirty = true;
+        });
+        let index = ui.draft.with(|draft| {
+            agents::refs(&draft.config)
+                .iter()
+                .position(|item| item.kind == kind && item.name == name)
+        });
+        if let Some(index) = index {
+            ui.select(Page::Agents, index);
+        }
+        close_form(ui);
+        ui.status
+            .set(format!("已新增 {}/{}，按 Space 设置状态", kind.key(), name));
+        return true;
+    }
+
+    let AgentAction::Edit(selected) = action else {
+        return false;
+    };
+    let status = match state.fields.first() {
+        Some(KitField::Select { index, .. }) => status_from_index(index.get()),
+        _ => mix_core::config::HarnessStatus::Off,
+    };
+    let model_names: Vec<String> = ui
+        .draft
+        .with(|draft| draft.config.mapped_models.keys().cloned().collect());
+    let models: Vec<String>;
     let mut roles = std::collections::BTreeMap::new();
-    let mut role_names: Vec<String> = Vec::new();
-    for field in &state.fields {
-        match field {
-            KitField::Toggle { label, on } if label.starts_with("开启代理") => {
-                enabled = on.get();
+    if agents::has_named_roles(selected.kind) {
+        // Role names are fixed; the exposed list is derived from the
+        // selected mapped models so it can never drift from the roles.
+        for (position, role) in agent_roles(selected.kind).iter().enumerate() {
+            if let Some(KitField::Select { options, index, .. }) = state.fields.get(1 + position)
+                && index.get() > 0
+                && let Some(model) = options.get(index.get())
+            {
+                roles.insert((*role).to_string(), model.clone());
             }
-            KitField::Toggle { label, on } => {
-                if on.get()
-                    && let Some(model) = label.strip_prefix("暴露 ")
-                {
-                    models.push(model.to_string());
-                }
-            }
-            KitField::Select { label, options, index } => {
-                let role = label.split_once(' ').map(|(role, _)| role.to_string());
-                if let (Some(role), Some(model)) = (role, options.get(index.get())) {
-                    roles.insert(role.clone(), model.clone());
-                    role_names.push(role);
-                }
-            }
-            _ => {}
+        }
+        let referenced: std::collections::BTreeSet<&String> = roles.values().collect();
+        models = model_names
+            .into_iter()
+            .filter(|name| referenced.contains(name))
+            .collect();
+    } else {
+        let chosen = state
+            .fields
+            .iter()
+            .find_map(|field| match field {
+                KitField::MultiSelect { selected, .. } => Some(selected.get()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        models = model_names
+            .into_iter()
+            .filter(|name| chosen.contains(name))
+            .collect();
+        if !models.is_empty() && selected.kind.roles().contains(&"default") {
+            let existing = ui.draft.with(|draft| {
+                agents::profile(&draft.config, selected.kind, &selected.name)
+                    .and_then(|profile| profile.roles.get("default").cloned())
+            });
+            let default = existing
+                .filter(|model| models.contains(model))
+                .unwrap_or_else(|| models[0].clone());
+            roles.insert("default".to_string(), default);
         }
     }
+    let previous = ui
+        .draft
+        .with(|draft| {
+            agents::profile(&draft.config, selected.kind, &selected.name)
+                .map(|profile| profile.status)
+        })
+        .unwrap_or(mix_core::config::HarnessStatus::Off);
+    let mut config = ui.draft.with(|draft| draft.config.clone());
+    if status == mix_core::config::HarnessStatus::Takeover {
+        for profile in &mut agents::configs_mut(selected.kind, &mut config).configs {
+            if profile.name != selected.name
+                && profile.status == mix_core::config::HarnessStatus::Takeover
+            {
+                profile.status = mix_core::config::HarnessStatus::Http;
+            }
+        }
+    }
+    if let Some(profile) = agents::profile_mut(&mut config, selected.kind, &selected.name) {
+        profile.status = status;
+        profile.mapped_models = models;
+        profile.roles = roles;
+    }
+    if let Some(error) = config.validate().into_iter().next() {
+        ui.status.set(format!(
+            "无法保存 {}/{}: {} — {}",
+            selected.kind.key(),
+            selected.name,
+            error.field,
+            error.message
+        ));
+        return false;
+    }
     ui.draft.update(|draft| {
-        let agent = match kind {
-            mix_core::takeover::AgentKind::Codex => &mut draft.config.agents.codex,
-            mix_core::takeover::AgentKind::Dsh => &mut draft.config.agents.dsh,
-            mix_core::takeover::AgentKind::Claude => &mut draft.config.agents.claude,
-            mix_core::takeover::AgentKind::Opencode => &mut draft.config.agents.opencode,
-        };
-        agent.enabled = enabled;
-        agent.mapped_models = models;
-        agent.roles = roles;
+        draft.config = config.clone();
         draft.dirty = true;
     });
-    let _ = role_names;
-    ui.kit.set(None);
-    ui.status
-        .set(format!("{} 已修改，按保存键写入配置", kind.key()));
+    crate::pages::save(ui);
+    let paths = mix_core::takeover::TakeoverPaths::system();
+    let result = if status == mix_core::config::HarnessStatus::Takeover {
+        mix_core::takeover::apply(&paths, &config, selected.kind)
+    } else if previous == mix_core::config::HarnessStatus::Takeover {
+        mix_core::takeover::revert(&paths, selected.kind)
+    } else {
+        Ok(())
+    };
+    if let Err(error) = result {
+        ui.status.set(format!(
+            "{}/{} 已保存，但接管操作失败: {error}",
+            selected.kind.key(),
+            selected.name
+        ));
+    } else {
+        crate::pages::refresh_takeover(ui);
+        ui.status.set(format!(
+            "{}/{}: {}",
+            selected.kind.key(),
+            selected.name,
+            status.label()
+        ));
+    }
+    close_form(ui);
     true
+}
+
+// --- Driving the open form --------------------------------------------------
+
+fn close_form(ui: &Rc<Ui>) {
+    ui.chooser.set(None);
+    ui.kit.set(None);
+}
+
+/// Commit the open form into the draft. Returns true when the form closed.
+pub fn commit(ui: &Rc<Ui>) -> bool {
+    // The chooser owns the keys while open; Enter confirms it instead.
+    if ui.chooser.get().is_some() {
+        return false;
+    }
+    let Some(state) = ui.kit.get() else {
+        return false;
+    };
+    match KIT_KIND.with(|slot| slot.get()) {
+        KitKind::Provider => commit_provider(ui, state),
+        KitKind::Setting => commit_setting(ui, state),
+        KitKind::Agent => commit_agent(ui, state),
+        KitKind::Model => commit_model(ui, state),
+        KitKind::Target => commit_target(ui, state),
+    }
+}
+
+/// Enter in an open form: confirm the chooser, open it for a select field,
+/// or commit the form.
+pub fn enter_focused(ui: &Rc<Ui>) -> bool {
+    if ui.chooser.get().is_some() {
+        return kit::chooser_confirm(ui);
+    }
+    let Some(state) = ui.kit.get() else {
+        return false;
+    };
+    let focus = state.focus.get();
+    if matches!(
+        state.fields.get(focus),
+        Some(KitField::Select { .. } | KitField::MultiSelect { .. })
+    ) {
+        kit::open_chooser(ui, focus);
+        return false;
+    }
+    commit(ui)
 }
 
 /// Leave the open modal without saving.
 pub fn cancel(ui: &Rc<Ui>) {
     if ui.kit.with(|kit| kit.is_some()) {
-        ui.kit.set(None);
+        if ui.chooser.get().is_some() {
+            kit::chooser_cancel(ui);
+            return;
+        }
+        close_form(ui);
         ui.status.set("已取消编辑".into());
         return;
     }
     if ui.detail.with(|detail| detail.is_some()) {
         ui.detail.set(None);
+        ui.pane.set(Pane::List);
     }
 }
 
-/// Tab: move focus to the next field.
-pub fn next_field(ui: &Rc<Ui>) {
-    let Some(state) = ui.kit.get() else {
+/// Tab / Shift+Tab: move focus by `delta`, wrapping around the form.
+pub fn next_field(ui: &Rc<Ui>, delta: isize) {
+    if ui.chooser.get().is_some() {
         return;
-    };
-    let count = state.fields.len().max(1);
-    state.focus.update(|focus| *focus = (*focus + 1) % count);
-}
-
-/// ↑/↓ in a form: move focus between rows.
-pub fn move_focus(ui: &Rc<Ui>, delta: isize) {
+    }
     let Some(state) = ui.kit.get() else {
         return;
     };
     let count = state.fields.len().max(1) as isize;
     state
         .focus
-        .update(|focus| *focus = ((*focus as isize + delta).clamp(0, count - 1)) as usize);
+        .update(|focus| *focus = (*focus as isize + delta).rem_euclid(count) as usize);
+    ui.status.set(format!(
+        "表单焦点：{} / {}",
+        state.focus.get() + 1,
+        state.fields.len().max(1)
+    ));
+}
+
+/// ↑/↓ in a form: move the chooser highlight while it is open, otherwise
+/// move focus between rows.
+pub fn move_focus(ui: &Rc<Ui>, delta: isize) {
+    if ui.chooser.get().is_some() {
+        kit::chooser_move(ui, delta);
+        return;
+    }
+    let Some(state) = ui.kit.get() else {
+        return;
+    };
+    let count = state.fields.len().max(1) as isize;
+    let focus = state.focus.get();
+    let next = (focus as isize + delta).clamp(0, count - 1) as usize;
+    state.focus.set(next);
+}
+
+/// Home/End in a form: jump to the first or last field.
+pub fn jump_focus(ui: &Rc<Ui>, first: bool) {
+    if ui.chooser.get().is_some() {
+        kit::chooser_jump(ui, first);
+        return;
+    }
+    let Some(state) = ui.kit.get() else {
+        return;
+    };
+    let count = state.fields.len();
+    state
+        .focus
+        .set(if first { 0 } else { count.saturating_sub(1) });
 }
 
 /// ←/→ on a selector row: cycle its choice.
 pub fn cycle_choice(ui: &Rc<Ui>, delta: isize) {
+    if ui.chooser.get().is_some() {
+        return;
+    }
     let Some(state) = ui.kit.get() else {
         return;
     };
@@ -608,18 +1351,34 @@ pub fn cycle_choice(ui: &Rc<Ui>, delta: isize) {
     if let Some(KitField::Select { options, index, .. }) = state.fields.get(focus)
         && !options.is_empty()
     {
-        let count = options.len() as isize;
-        index.update(|current| *current = ((*current as isize + delta).rem_euclid(count)) as usize);
+        let last = options.len().saturating_sub(1) as isize;
+        index.update(|current| *current = ((*current as isize + delta).clamp(0, last)) as usize);
+        if let Some(option) = options.get(index.get()) {
+            ui.status.set(format!("已选择：{option}"));
+        }
     }
 }
 
-/// Space/Enter on a toggle row: flip it.
+/// Space on a toggle row: flip it; on a multi-select chooser, toggle the
+/// highlighted option; on select controls, open the chooser.
 pub fn toggle_focused(ui: &Rc<Ui>) {
+    if let Some(chooser) = ui.chooser.get() {
+        if matches!(chooser.value, kit::ChooserValue::Multi { .. }) {
+            kit::chooser_toggle(ui);
+        } else {
+            kit::chooser_confirm(ui);
+        }
+        return;
+    }
     let Some(state) = ui.kit.get() else {
         return;
     };
     let focus = state.focus.get();
-    if let Some(KitField::Toggle { on, .. }) = state.fields.get(focus) {
-        on.update(|value| *value = !*value);
+    match state.fields.get(focus) {
+        Some(KitField::Toggle { on, .. }) => on.update(|value| *value = !*value),
+        Some(KitField::Select { .. } | KitField::MultiSelect { .. }) => {
+            kit::open_chooser(ui, focus)
+        }
+        _ => {}
     }
 }

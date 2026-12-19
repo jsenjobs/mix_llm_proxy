@@ -8,30 +8,24 @@
 use serde_json::{Map, Value};
 
 use super::{
-    TakeoverError, TakeoverPaths, TakeoverStatus, backup, gateway_base, inbound_token,
-    read_to_string, write_atomic, ROUTE_NAME,
+    AgentKind, ROUTE_NAME, TakeoverError, TakeoverPaths, TakeoverStatus, backup,
+    gateway_profile_base, inbound_token, read_to_string, takeover_config, write_atomic,
 };
-use crate::config::Config;
+use crate::config::{AgentConfig, Config};
 
 const PROVIDER_KEY: &str = "mix-llm-proxy";
 
 /// The models opencode should list for our provider.
-fn route_models(config: &Config) -> Value {
+fn route_models(config: &Config, profile: &AgentConfig) -> Value {
     let mut models = Map::new();
-    for name in &config.agents.opencode.mapped_models {
+    for name in &profile.mapped_models {
         let Some(model) = config.mapped_models.get(name) else {
             continue;
         };
         let mut entry = Map::new();
-        entry.insert(
-            "name".into(),
-            Value::String(model.display_name.clone().unwrap_or_else(|| name.clone())),
-        );
+        entry.insert("name".into(), Value::String(name.clone()));
         if let Some(window) = model.context_window {
-            entry.insert(
-                "limit".into(),
-                serde_json::json!({ "context": window }),
-            );
+            entry.insert("limit".into(), serde_json::json!({ "context": window }));
         }
         models.insert(name.clone(), Value::Object(entry));
     }
@@ -39,6 +33,7 @@ fn route_models(config: &Config) -> Value {
 }
 
 fn managed_document(original: &str, config: &Config) -> Result<String, TakeoverError> {
+    let profile = takeover_config(config, AgentKind::Opencode)?;
     let mut document: Value = if original.trim().is_empty() {
         Value::Object(Map::new())
     } else {
@@ -55,13 +50,10 @@ fn managed_document(original: &str, config: &Config) -> Result<String, TakeoverE
     let providers = providers
         .as_object_mut()
         .ok_or_else(|| TakeoverError::Json("provider is not an object".into()))?;
-    let base = gateway_base(config);
+    let base = gateway_profile_base(config, AgentKind::Opencode, &profile.name);
     let token = inbound_token(config);
     let mut provider = Map::new();
-    provider.insert(
-        "name".into(),
-        Value::String(ROUTE_NAME.to_string()),
-    );
+    provider.insert("name".into(), Value::String(ROUTE_NAME.to_string()));
     provider.insert(
         "npm".into(),
         Value::String("@ai-sdk/openai-compatible".into()),
@@ -74,10 +66,10 @@ fn managed_document(original: &str, config: &Config) -> Result<String, TakeoverE
             "setCacheKey": true,
         }),
     );
-    provider.insert("models".into(), route_models(config));
+    provider.insert("models".into(), route_models(config, profile));
     providers.insert(PROVIDER_KEY.into(), Value::Object(provider));
     // Select our route as the default model (`provider/model`).
-    if let Some(model) = config.agents.opencode.roles.get("default") {
+    if let Some(model) = profile.roles.get("default") {
         root.insert(
             "model".into(),
             Value::String(format!("{PROVIDER_KEY}/{model}")),
@@ -122,8 +114,8 @@ pub fn revert(paths: &TakeoverPaths) -> Result<(), TakeoverError> {
             .expect("root object checked above")
             .remove("model");
     }
-    let text = serde_json::to_string_pretty(&document)
-        .map_err(|e| TakeoverError::Json(e.to_string()))?;
+    let text =
+        serde_json::to_string_pretty(&document).map_err(|e| TakeoverError::Json(e.to_string()))?;
     write_atomic(&path, &text)?;
     Ok(())
 }
@@ -143,7 +135,10 @@ pub fn status(paths: &TakeoverPaths, config: &Config) -> TakeoverStatus {
     else {
         return TakeoverStatus::PendingApply;
     };
-    let base = gateway_base(config);
+    let Ok(profile) = takeover_config(config, AgentKind::Opencode) else {
+        return TakeoverStatus::PendingApply;
+    };
+    let base = gateway_profile_base(config, AgentKind::Opencode, &profile.name);
     let points_at_us = provider
         .get("options")
         .and_then(|options| options.get("baseURL"))

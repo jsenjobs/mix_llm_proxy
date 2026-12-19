@@ -8,31 +8,31 @@
 use serde_json::{Map, Value};
 
 use super::{
-    TakeoverError, TakeoverPaths, TakeoverStatus, backup, gateway_base, inbound_token,
-    read_to_string, write_atomic,
+    AgentKind, TakeoverError, TakeoverPaths, TakeoverStatus, backup, gateway_profile_base,
+    inbound_token, read_to_string, takeover_config, write_atomic,
 };
-use crate::config::Config;
+use crate::config::{AgentConfig, Config};
 
 /// The role env var names Claude Code reads (`sonnet` → `…_SONNET_MODEL`).
 const ROLES: [&str; 4] = ["sonnet", "opus", "fable", "haiku"];
 
 /// The role a mapped model fills when `roles` names none: there is exactly
 /// one choice, or a `default` role was configured.
-fn role_model(config: &Config, role: &str) -> Option<String> {
-    let agent = &config.agents.claude;
-    agent
+fn role_model(profile: &AgentConfig, role: &str) -> Option<String> {
+    profile
         .roles
         .get(role)
         .cloned()
-        .or_else(|| agent.roles.get("default").cloned())
+        .or_else(|| profile.roles.get("default").cloned())
         .or_else(|| {
             // One model, or a single choice, stands for every role.
-            let models = &agent.mapped_models;
+            let models = &profile.mapped_models;
             (models.len() == 1).then(|| models[0].clone())
         })
 }
 
 fn managed_document(original: &str, config: &Config) -> Result<String, TakeoverError> {
+    let profile = takeover_config(config, AgentKind::Claude)?;
     let mut document: Value = if original.trim().is_empty() {
         Value::Object(Map::new())
     } else {
@@ -47,14 +47,14 @@ fn managed_document(original: &str, config: &Config) -> Result<String, TakeoverE
     let env = env
         .as_object_mut()
         .ok_or_else(|| TakeoverError::Json("settings.json env is not an object".into()))?;
-    let base = gateway_base(config);
+    let base = gateway_profile_base(config, AgentKind::Claude, &profile.name);
     let token = inbound_token(config);
     env.insert("ANTHROPIC_BASE_URL".into(), Value::String(base));
     env.insert("ANTHROPIC_AUTH_TOKEN".into(), Value::String(token));
     // The message protocol is the only one Claude Code speaks; the gateway
     // routes it to whichever mapped targets carry a `messages` chain.
     for role in ROLES {
-        let Some(model) = role_model(config, role) else {
+        let Some(model) = role_model(profile, role) else {
             continue;
         };
         // The upstream model id, as Claude Code appends a context suffix
@@ -95,7 +95,10 @@ pub fn status(paths: &TakeoverPaths, config: &Config) -> TakeoverStatus {
     let Some(env) = document.get("env") else {
         return TakeoverStatus::PendingApply;
     };
-    let base = gateway_base(config);
+    let Ok(profile) = takeover_config(config, AgentKind::Claude) else {
+        return TakeoverStatus::PendingApply;
+    };
+    let base = gateway_profile_base(config, AgentKind::Claude, &profile.name);
     let ours = env
         .get("ANTHROPIC_BASE_URL")
         .and_then(Value::as_str)

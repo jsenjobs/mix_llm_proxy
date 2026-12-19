@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use axum::extract::State;
+use axum::extract::{OriginalUri, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -15,6 +15,7 @@ use mix_core::logstore::LogStore;
 use mix_core::protocol::Protocol;
 use mix_core::route;
 use mix_core::script::Scripts;
+use mix_core::takeover::AgentKind;
 
 pub mod auth;
 pub mod errors;
@@ -36,9 +37,7 @@ impl AppState {
         let failover = config.load().failover.clone();
         Self {
             config,
-            http: reqwest::Client::builder()
-                .build()
-                .expect("reqwest client"),
+            http: reqwest::Client::builder().build().expect("reqwest client"),
             logs: Arc::new(logs),
             circuits: Arc::new(Mutex::new(Circuits::new(&failover))),
             scripts: Arc::new(arc_swap::ArcSwap::from_pointee(Scripts::default())),
@@ -48,10 +47,21 @@ impl AppState {
 
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .route("/v1/models", get(list_models))
-        .route("/v1/messages", post(messages))
-        .route("/v1/responses", post(responses))
-        .route("/v1/chat/completions", post(chat))
+        .route("/{harness}/{profile}/v1/models", get(list_models_scoped))
+        .route("/{harness}/{profile}/v1/messages", post(messages_scoped))
+        .route("/{harness}/{profile}/v1/responses", post(responses_scoped))
+        .route(
+            "/{harness}/{profile}/v1/chat/completions",
+            post(chat_scoped),
+        )
+        .route(
+            "/{harness}/{profile}/v1beta/models",
+            get(gemini_models_scoped),
+        )
+        .route(
+            "/{harness}/{profile}/v1beta/{*action}",
+            post(gemini_generate_scoped),
+        )
         .fallback(not_found)
         .with_state(state)
 }
@@ -60,40 +70,175 @@ async fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "not found").into_response()
 }
 
-async fn messages(
+async fn messages_scoped(
     State(state): State<AppState>,
+    Path((harness, profile)): Path<(String, String)>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    proxy(state, Protocol::Messages, headers, body).await
+    match AgentKind::from_key(&harness) {
+        Some(kind) => proxy_scoped(state, kind, profile, Protocol::Messages, headers, body).await,
+        None => harness_not_found(&harness, &profile),
+    }
 }
 
-async fn responses(
+async fn responses_scoped(
     State(state): State<AppState>,
+    Path((harness, profile)): Path<(String, String)>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    proxy(state, Protocol::Responses, headers, body).await
+    match AgentKind::from_key(&harness) {
+        Some(kind) => proxy_scoped(state, kind, profile, Protocol::Responses, headers, body).await,
+        None => harness_not_found(&harness, &profile),
+    }
 }
 
-async fn chat(
+async fn chat_scoped(
     State(state): State<AppState>,
+    Path((harness, profile)): Path<(String, String)>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    proxy(state, Protocol::Chat, headers, body).await
+    match AgentKind::from_key(&harness) {
+        Some(kind) => proxy_scoped(state, kind, profile, Protocol::Chat, headers, body).await,
+        None => harness_not_found(&harness, &profile),
+    }
 }
 
-async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn gemini_models_scoped(
+    State(state): State<AppState>,
+    Path((harness, profile)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(kind) = AgentKind::from_key(&harness) else {
+        return harness_not_found(&harness, &profile);
+    };
+    if kind.protocol() != Protocol::Gemini {
+        return harness_not_found(&harness, &profile);
+    }
     let config = state.config.load_full();
     if !auth::authorized(&config.server.inbound_token, &headers) {
-        return errors::protocol_error(Protocol::Chat, StatusCode::UNAUTHORIZED, "auth", "invalid token")
-            .into_response();
+        return errors::protocol_error(
+            Protocol::Gemini,
+            StatusCode::UNAUTHORIZED,
+            "auth",
+            "invalid token",
+        )
+        .into_response();
+    }
+    if route::profile_config(&config, kind, &profile).is_none() {
+        return harness_not_found(kind.key(), &profile);
+    }
+    let models = route::exposed_models_for_profile(&config, kind, &profile, Protocol::Gemini);
+    let models: Vec<Value> = models
+        .into_iter()
+        .map(|(id, context_window)| {
+            let mut model = json!({
+                "name": format!("models/{id}"),
+                "displayName": id,
+                "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
+            });
+            if let Some(window) = context_window {
+                model["inputTokenLimit"] = json!(window);
+            }
+            model
+        })
+        .collect();
+    Json(json!({"models": models})).into_response()
+}
+
+async fn gemini_generate_scoped(
+    State(state): State<AppState>,
+    Path((harness, profile, action)): Path<(String, String, String)>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(kind) = AgentKind::from_key(&harness) else {
+        return harness_not_found(&harness, &profile);
+    };
+    if kind.protocol() != Protocol::Gemini {
+        return harness_not_found(&harness, &profile);
+    }
+    let Some(external_model) = gemini_model_from_action(&action) else {
+        return errors::protocol_error(
+            Protocol::Gemini,
+            StatusCode::BAD_REQUEST,
+            "invalid_model",
+            "the Gemini action does not contain a model",
+        )
+        .into_response();
+    };
+    let query = uri.query().map(str::to_string);
+    let stream = action.contains("streamGenerateContent")
+        || query
+            .as_deref()
+            .is_some_and(|query| query.split('&').any(|part| part == "alt=sse"));
+    let mut ctx = forward::RequestContext::new(Protocol::Gemini, external_model, stream, &headers);
+    ctx.harness = Some(kind);
+    ctx.config_name = Some(profile);
+    ctx.action = Some(action);
+    ctx.query = query;
+    match forward::execute(&state, &mut ctx, &headers, &body).await {
+        Ok(result) => proxy_response(result, stream),
+        Err(error) => errors::protocol_error(
+            Protocol::Gemini,
+            error.status,
+            if error.status == StatusCode::SERVICE_UNAVAILABLE {
+                "overloaded"
+            } else {
+                "invalid_model"
+            },
+            &error.message,
+        )
+        .into_response(),
+    }
+}
+
+fn gemini_model_from_action(action: &str) -> Option<String> {
+    action
+        .strip_prefix("models/")?
+        .split_once(':')
+        .map(|(model, _)| model.to_string())
+        .filter(|model| !model.is_empty())
+}
+
+async fn list_models_scoped(
+    State(state): State<AppState>,
+    Path((harness, profile)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(kind) = AgentKind::from_key(&harness) else {
+        return harness_not_found(&harness, &profile);
+    };
+    list_models_common(state, headers, kind, profile).await
+}
+
+async fn list_models_common(
+    state: AppState,
+    headers: HeaderMap,
+    kind: AgentKind,
+    profile: String,
+) -> Response {
+    let config = state.config.load_full();
+    if !auth::authorized(&config.server.inbound_token, &headers) {
+        return errors::protocol_error(
+            Protocol::Chat,
+            StatusCode::UNAUTHORIZED,
+            "auth",
+            "invalid token",
+        )
+        .into_response();
+    }
+    if route::profile_config(&config, kind, &profile).is_none() {
+        return harness_not_found(kind.key(), &profile);
     }
     let mut seen = std::collections::BTreeSet::new();
     let mut data = Vec::new();
-    for protocol in [Protocol::Messages, Protocol::Responses, Protocol::Chat] {
-        for (id, context_window) in route::exposed_models_for(&config, protocol) {
+    for protocol in [kind.protocol()] {
+        let models = route::exposed_models_for_profile(&config, kind, &profile, protocol);
+        for (id, context_window) in models {
             if !seen.insert(id.clone()) {
                 continue;
             }
@@ -101,20 +246,54 @@ async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Respo
             if let Some(window) = context_window {
                 entry["context_window"] = json!(window);
             }
-            if let Some(display) = config
-                .mapped_models
-                .get(&id)
-                .and_then(|m| m.display_name.clone())
-            {
-                entry["display_name"] = json!(display);
-            }
             data.push(entry);
         }
     }
     Json(json!({"object": "list", "data": data})).into_response()
 }
 
-async fn proxy(state: AppState, protocol: Protocol, headers: HeaderMap, body: Value) -> Response {
+fn harness_not_found(harness: &str, profile: &str) -> Response {
+    errors::protocol_error(
+        Protocol::Chat,
+        StatusCode::NOT_FOUND,
+        "harness_not_found",
+        &format!("harness config `{harness}/{profile}` is not active"),
+    )
+    .into_response()
+}
+
+async fn proxy_scoped(
+    state: AppState,
+    kind: AgentKind,
+    profile: String,
+    protocol: Protocol,
+    headers: HeaderMap,
+    body: Value,
+) -> Response {
+    if kind.protocol() != protocol {
+        return errors::protocol_error(
+            protocol,
+            StatusCode::NOT_FOUND,
+            "wrong_protocol",
+            &format!(
+                "{} configs only expose {}",
+                kind.key(),
+                kind.protocol().key()
+            ),
+        )
+        .into_response();
+    }
+    proxy_common(state, kind, profile, protocol, headers, body).await
+}
+
+async fn proxy_common(
+    state: AppState,
+    kind: AgentKind,
+    profile: String,
+    protocol: Protocol,
+    headers: HeaderMap,
+    body: Value,
+) -> Response {
     let config = state.config.load_full();
     if !auth::authorized(&config.server.inbound_token, &headers) {
         return errors::protocol_error(protocol, StatusCode::UNAUTHORIZED, "auth", "invalid token")
@@ -136,30 +315,10 @@ async fn proxy(state: AppState, protocol: Protocol, headers: HeaderMap, body: Va
     }
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let mut ctx = forward::RequestContext::new(protocol, external_model, stream, &headers);
+    ctx.harness = Some(kind);
+    ctx.config_name = Some(profile);
     match forward::execute(&state, &mut ctx, &headers, &body).await {
-        Ok(result) => {
-            let mut response = Response::new(match result.body {
-                forward::FinalBody::Buffered(bytes) => axum::body::Body::from(bytes),
-                forward::FinalBody::Stream(receiver) => axum::body::Body::from_stream(
-                    tokio_stream::wrappers::ReceiverStream::new(receiver),
-                ),
-            });
-            *response.status_mut() = result.status;
-            for (name, value) in &result.headers {
-                response.headers_mut().append(name.clone(), value.clone());
-            }
-            if stream {
-                response.headers_mut().insert(
-                    "content-type",
-                    axum::http::HeaderValue::from_static("text/event-stream"),
-                );
-                response.headers_mut().insert(
-                    "cache-control",
-                    axum::http::HeaderValue::from_static("no-cache"),
-                );
-            }
-            response
-        }
+        Ok(result) => proxy_response(result, stream),
         Err(error) => errors::protocol_error(
             protocol,
             error.status,
@@ -172,6 +331,30 @@ async fn proxy(state: AppState, protocol: Protocol, headers: HeaderMap, body: Va
         )
         .into_response(),
     }
+}
+
+fn proxy_response(result: forward::FinalResponse, stream: bool) -> Response {
+    let mut response = Response::new(match result.body {
+        forward::FinalBody::Buffered(bytes) => axum::body::Body::from(bytes),
+        forward::FinalBody::Stream(receiver) => {
+            axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(receiver))
+        }
+    });
+    *response.status_mut() = result.status;
+    for (name, value) in &result.headers {
+        response.headers_mut().append(name.clone(), value.clone());
+    }
+    if stream {
+        response.headers_mut().insert(
+            "content-type",
+            axum::http::HeaderValue::from_static("text/event-stream"),
+        );
+        response.headers_mut().insert(
+            "cache-control",
+            axum::http::HeaderValue::from_static("no-cache"),
+        );
+    }
+    response
 }
 
 /// Handle for a running server.
