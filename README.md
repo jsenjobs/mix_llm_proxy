@@ -130,7 +130,8 @@ default = "deepseek-v4.1-flash"
 name = "default"
 status = "takeover"
 mapped_models = ["deepseek-v4.1-flash"]
-profiles = ["tui"]
+# profiles 留空时接管 ~/.dsh/profiles 下所有已安装 profile（tui/web/desktop/headless/acp 等）
+profiles = []
 [agents.dsh.configs.roles]
 default = "deepseek-v4.1-flash"
 

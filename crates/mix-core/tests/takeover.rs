@@ -365,6 +365,64 @@ fn dsh_apply_stores_the_api_key_as_a_credential_ref() {
 }
 
 #[test]
+fn dsh_apply_covers_all_installed_profiles_and_reverts_each() {
+    let (_dir, paths, config) = setup();
+    let tui = paths.dsh_profile_patch("tui");
+    fs::write(&tui, "[]\n").unwrap();
+    let originals = [
+        (
+            "web",
+            "- id: ui-settings-general\n  config:\n    profile: web\n",
+        ),
+        ("desktop", "[]\n"),
+        ("headless", "- id: x\n  config:\n    k: headless\n"),
+        ("acp", "[]\n"),
+    ];
+    for (profile, text) in originals {
+        let path = paths.dsh_profile_patch(profile);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+    }
+
+    takeover::apply(&paths, &config, AgentKind::Dsh).unwrap();
+    for profile in ["tui", "web", "desktop", "headless", "acp"] {
+        let text = fs::read_to_string(paths.dsh_profile_patch(profile)).unwrap();
+        assert!(text.contains("mix-llm-proxy"), "{profile}: {text}");
+        assert!(
+            text.contains("baseURL: http://127.0.0.1:15722/dsh/default"),
+            "{profile}: {text}"
+        );
+        assert!(text.contains("reasoningEfforts"), "{profile}: {text}");
+        assert_eq!(
+            takeover::status_all(&paths, &config)
+                .iter()
+                .find(|(k, _)| *k == AgentKind::Dsh)
+                .unwrap()
+                .1,
+            TakeoverStatus::Applied
+        );
+    }
+    let web = fs::read_to_string(paths.dsh_profile_patch("web")).unwrap();
+    assert!(
+        web.contains("profile: web"),
+        "web patch not preserved: {web}"
+    );
+
+    takeover::revert(&paths, AgentKind::Dsh).unwrap();
+    assert_eq!(
+        fs::read_to_string(paths.dsh_profile_patch("tui")).unwrap(),
+        "[]\n"
+    );
+    for (profile, text) in originals {
+        assert_eq!(
+            fs::read_to_string(paths.dsh_profile_patch(profile)).unwrap(),
+            text,
+            "{profile}"
+        );
+    }
+}
+
+#[test]
 fn dsh_refuses_js_tags_and_missing_profiles() {
     let (_dir, paths, config) = setup();
     let patch = paths.dsh_profile_patch("tui");

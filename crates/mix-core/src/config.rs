@@ -296,19 +296,8 @@ pub struct AgentConfig {
     /// Logical role → exposed model id. Most harnesses use `default`;
     /// Claude additionally uses `sonnet`/`opus`/`fable`/`haiku`.
     pub roles: BTreeMap<String, String>,
-    /// dsh profiles the takeover writes (default `["tui"]`).
+    /// dsh profiles the takeover writes (empty means every installed profile).
     pub profiles: Vec<String>,
-}
-
-impl AgentConfig {
-    /// The dsh profile list with the documented default applied.
-    pub fn profiles_or_default(&self) -> Vec<String> {
-        if self.profiles.is_empty() {
-            vec!["tui".to_string()]
-        } else {
-            self.profiles.clone()
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]

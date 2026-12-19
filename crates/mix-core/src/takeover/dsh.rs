@@ -163,6 +163,41 @@ fn managed_base_url(patch: &str, expected: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Installed dsh profiles: directories under `~/.dsh/profiles` that contain
+/// a `cordis.patch.yml` layer.
+fn installed_profiles(paths: &TakeoverPaths) -> Vec<String> {
+    let dir = paths.home.join(".dsh").join("profiles");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut profiles: Vec<String> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = entry.file_name().into_string().ok()?;
+            (path.is_dir() && path.join("cordis.patch.yml").is_file()).then_some(name)
+        })
+        .collect();
+    profiles.sort();
+    profiles
+}
+
+/// Profiles the takeover covers: an explicit list when configured, otherwise
+/// every installed profile (tui, web, desktop, headless, acp, custom...).
+fn target_profiles(paths: &TakeoverPaths, takeover: &AgentConfig) -> Vec<String> {
+    if takeover.profiles.is_empty() {
+        installed_profiles(paths)
+    } else {
+        takeover.profiles.clone()
+    }
+}
+
+fn profile_backup_key(profile: &str) -> String {
+    // Distinct from the `dsh` key used for credentials/model.json so that
+    // each profile's same-named cordis.patch.yml has its own backup slot.
+    format!("dshp-{profile}")
+}
+
 fn model_json(original: &str, profile: &AgentConfig) -> String {
     let model = profile.roles.get("default").cloned().unwrap_or_default();
     let mut value: serde_json::Value = serde_json::from_str(original).unwrap_or_default();
@@ -176,8 +211,17 @@ fn model_json(original: &str, profile: &AgentConfig) -> String {
 pub fn apply(paths: &TakeoverPaths, config: &Config) -> Result<(), TakeoverError> {
     let takeover = takeover_config(config, AgentKind::Dsh)?;
     let token = inbound_token(config);
-    for profile in takeover.profiles_or_default() {
-        let patch_path = paths.dsh_profile_patch(&profile);
+    let profiles = target_profiles(paths, takeover);
+    if profiles.is_empty() {
+        return Err(TakeoverError::Conflict(
+            "no installed dsh profiles found under ~/.dsh/profiles".into(),
+        ));
+    }
+    // Prepare every profile before writing anything, so a bad profile cannot
+    // leave the takeover half-applied.
+    let mut plans = Vec::with_capacity(profiles.len());
+    for profile in &profiles {
+        let patch_path = paths.dsh_profile_patch(profile);
         let Some(original) = read_to_string(&patch_path)? else {
             return Err(TakeoverError::Conflict(format!(
                 "dsh profile `{profile}` is not installed"
@@ -193,7 +237,10 @@ pub fn apply(paths: &TakeoverPaths, config: &Config) -> Result<(), TakeoverError
             )));
         }
         let managed = managed_patch(&original, config, takeover)?;
-        backup::save(&paths.state, "dsh", &patch_path)?;
+        plans.push((profile.clone(), patch_path, managed));
+    }
+    for (profile, patch_path, managed) in plans {
+        backup::save(&paths.state, &profile_backup_key(&profile), &patch_path)?;
         write_atomic(&patch_path, &managed)?;
     }
     let credentials_path = paths.dsh_credentials();
@@ -216,8 +263,18 @@ pub fn apply(paths: &TakeoverPaths, config: &Config) -> Result<(), TakeoverError
 
 pub fn revert(paths: &TakeoverPaths) -> Result<(), TakeoverError> {
     let mut restored = false;
-    for profile in ["tui", "web", "desktop", "headless", "acp"] {
-        restored |= backup::restore(&paths.state, "dsh", &paths.dsh_profile_patch(profile))?;
+    let mut profiles = installed_profiles(paths);
+    for known in ["tui", "web", "desktop", "headless", "acp"] {
+        if !profiles.iter().any(|profile| profile == known) {
+            profiles.push(known.to_string());
+        }
+    }
+    for profile in profiles {
+        restored |= backup::restore(
+            &paths.state,
+            &profile_backup_key(&profile),
+            &paths.dsh_profile_patch(&profile),
+        )?;
     }
     restored |= backup::restore(&paths.state, "dsh", &paths.dsh_credentials())?;
     restored |= backup::restore(&paths.state, "dsh", &paths.dsh_tui_model())?;
@@ -231,25 +288,39 @@ pub fn status(paths: &TakeoverPaths, config: &Config) -> TakeoverStatus {
     let Ok(takeover) = takeover_config(config, AgentKind::Dsh) else {
         return TakeoverStatus::PendingApply;
     };
-    let profile = takeover
-        .profiles_or_default()
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| "tui".into());
-    let patch_path = paths.dsh_profile_patch(&profile);
-    let Ok(Some(patch)) = read_to_string(&patch_path) else {
+    let profiles = target_profiles(paths, takeover);
+    if profiles.is_empty() {
         return TakeoverStatus::NotInstalled;
-    };
+    }
     let base = gateway_profile_base(config, AgentKind::Dsh, &takeover.name);
     let model = read_to_string(&paths.dsh_tui_model())
         .ok()
         .flatten()
         .unwrap_or_default();
     let model_ok = model.contains(ROUTE_NAME);
-    if !patch.contains(ROUTE_NAME) {
-        return TakeoverStatus::PendingApply;
+    let mut any_missing_route = false;
+    let mut all_managed = true;
+    for profile in profiles {
+        let patch_path = paths.dsh_profile_patch(&profile);
+        let Ok(Some(patch)) = read_to_string(&patch_path) else {
+            return TakeoverStatus::NotInstalled;
+        };
+        if !patch.contains(ROUTE_NAME) {
+            any_missing_route = true;
+            all_managed = false;
+            continue;
+        }
+        if !managed_base_url(&patch, &base) {
+            all_managed = false;
+        }
     }
-    if managed_base_url(&patch, &base) && model_ok {
+    if !all_managed {
+        if any_missing_route {
+            TakeoverStatus::PendingApply
+        } else {
+            TakeoverStatus::Drifted
+        }
+    } else if model_ok {
         TakeoverStatus::Applied
     } else {
         TakeoverStatus::Drifted
