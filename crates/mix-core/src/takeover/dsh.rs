@@ -117,16 +117,20 @@ fn credentials_document(original: &str, token: &str) -> Result<String, TakeoverE
         .ok_or_else(|| TakeoverError::Yaml("credentials root is not a mapping".into()))?;
     root.entry(Value::from("version"))
         .or_insert_with(|| Value::from(1));
-    let records = root
-        .entry(Value::from("records"))
+    // `llm-pi-ai` resolves `apiKeyEnv` through the credential-reference
+    // namespace (`refs`), where the key is the POSIX identifier itself.
+    // `records` uses `<scope>/<id>` credential keys, so a bare env name there
+    // makes dsh fail on boot.
+    let refs = root
+        .entry(Value::from("refs"))
         .or_insert_with(|| Value::Mapping(Mapping::new()));
-    if let Some(records) = records.as_mapping_mut() {
-        let mut record = Mapping::new();
-        record.insert(Value::from("kind"), Value::from("api-key"));
-        let mut payload = Mapping::new();
-        payload.insert(Value::from("value"), Value::from(token));
-        record.insert(Value::from("payload"), Value::Mapping(payload));
-        records.insert(Value::from(CREDENTIAL_REF), Value::Mapping(record));
+    let refs = refs
+        .as_mapping_mut()
+        .ok_or_else(|| TakeoverError::Yaml("credentials refs is not a mapping".into()))?;
+    refs.insert(Value::from(CREDENTIAL_REF), Value::from(token));
+    // Remove the malformed bare-key record written by older builds.
+    if let Some(records) = root.get_mut("records").and_then(Value::as_mapping_mut) {
+        records.remove(CREDENTIAL_REF);
     }
     serde_yaml::to_string(&doc).map_err(|e| TakeoverError::Yaml(e.to_string()))
 }

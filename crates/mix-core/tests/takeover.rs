@@ -297,6 +297,47 @@ fn dsh_apply_writes_route_credentials_and_model_choice() {
 }
 
 #[test]
+fn dsh_apply_stores_the_api_key_as_a_credential_ref() {
+    let (_dir, paths, config) = setup();
+    let patch = paths.dsh_profile_patch("tui");
+    fs::write(&patch, "[]\n").unwrap();
+    // Existing dsh stores keep working, and a record written by the old
+    // adapter (bare env-var name under `records`) is migrated away.
+    fs::write(
+        paths.dsh_credentials(),
+        "version: 1\nrefs:\n  KEEP: keep\nrecords:\n  client-connection/browser-session:\n    kind: grant\n    payload:\n      version: 1\n      secret: s\n  MIX_LLM_PROXY_API_KEY:\n    kind: api-key\n    payload:\n      value: stale\n",
+    )
+    .unwrap();
+
+    takeover::apply(&paths, &config, AgentKind::Dsh).unwrap();
+    let text = fs::read_to_string(paths.dsh_credentials()).unwrap();
+    let doc: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+    let token = takeover::inbound_token(&config);
+    assert_eq!(doc.get("version").and_then(serde_yaml::Value::as_i64), Some(1));
+    let refs = doc.get("refs").and_then(serde_yaml::Value::as_mapping).unwrap();
+    assert_eq!(
+        refs.get("MIX_LLM_PROXY_API_KEY").and_then(serde_yaml::Value::as_str),
+        Some(token.as_str()),
+        "{text}"
+    );
+    assert_eq!(
+        refs.get("KEEP").and_then(serde_yaml::Value::as_str),
+        Some("keep"),
+        "{text}"
+    );
+    let records = doc.get("records").and_then(serde_yaml::Value::as_mapping).unwrap();
+    assert!(records.get("MIX_LLM_PROXY_API_KEY").is_none(), "{text}");
+    assert_eq!(
+        records
+            .get("client-connection/browser-session")
+            .and_then(|record| record.get("kind"))
+            .and_then(serde_yaml::Value::as_str),
+        Some("grant"),
+        "{text}"
+    );
+}
+
+#[test]
 fn dsh_refuses_js_tags_and_missing_profiles() {
     let (_dir, paths, config) = setup();
     let patch = paths.dsh_profile_patch("tui");
