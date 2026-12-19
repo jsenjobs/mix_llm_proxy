@@ -162,8 +162,18 @@ fn list_view(rows: Vec<mix_core::logstore::RequestRow>) -> impl IntoElement {
             .attempts(&row.request_id)
             .unwrap_or_default();
         let circuit_skipped = row.circuit_skipped(&attempts);
+        let stream_error = !circuit_skipped
+            && row.status_code > 0
+            && row.status_code < 400
+            && row
+                .error_message
+                .as_deref()
+                .is_some_and(|message| !message.is_empty());
+        let cancelled = stream_error && row.error_message.as_deref() == Some("client disconnected");
         let tone = if circuit_skipped {
             Tone::HalfOpen
+        } else if stream_error {
+            if cancelled { Tone::Muted } else { Tone::Warn }
         } else if row.status_code >= 500 {
             Tone::Warn
         } else if row.status_code >= 400 {
@@ -197,6 +207,8 @@ fn list_view(rows: Vec<mix_core::logstore::RequestRow>) -> impl IntoElement {
                     .child(
                         text(if circuit_skipped {
                             "熔断".to_string()
+                        } else if stream_error {
+                            if cancelled { "取消" } else { "流断" }.to_string()
                         } else {
                             row.status_code.to_string()
                         })

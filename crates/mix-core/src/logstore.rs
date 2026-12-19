@@ -348,7 +348,8 @@ impl LogStore {
             generated_tokens,
             generation_ms,
         ): (i64, i64, i64, Option<f64>, i64, i64, i64, i64, i64, i64) = connection.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(status_code < 400 AND status_code > 0), 0), \
+            "SELECT COUNT(*), COALESCE(SUM(status_code < 400 AND status_code > 0 \
+             AND COALESCE(error_message, '') = ''), 0), \
              COALESCE(SUM(failover), 0), AVG(first_token_ms), \
              COALESCE(SUM(COALESCE(input_tokens, 0)), 0), \
              COALESCE(SUM(COALESCE(output_tokens, 0)), 0), \
@@ -685,6 +686,21 @@ mod tests {
         assert_eq!(stats.output_tokens, 50);
         assert_eq!(stats.cache_read_tokens, 400);
         assert_eq!(stats.cache_creation_tokens, 20);
+    }
+
+    #[test]
+    fn stream_errors_with_200_are_not_counted_as_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LogStore::open(&dir.path().join("logs.db")).unwrap();
+        let writer = store.writer();
+        let mut record = sample_request("r-stream", "m1", 200, 1000);
+        record.error_message = Some("stream idle timeout".into());
+        record.failover = false;
+        writer.request(&record);
+        writer.flush();
+        let stats = store.stats_since(0).unwrap();
+        assert_eq!(stats.total, 1);
+        assert_eq!(stats.ok, 0);
     }
 
     #[test]

@@ -171,7 +171,7 @@ language = "zh"
 - 协议探测：对 `{base}/messages`、`{base}/responses`、`{base}/chat/completions` 各发一次空 JSON `POST`：
   - `404` → 该协议不支持；
   - `400/401/403/422` 等「端点存在但请求不合法」→ 支持；
-  - 传输错误/5xx → 标记 unknown，沿用上次结果。
+  - 传输错误/5xx/429/超时 → 标记 unknown，沿用上次结果。
 - 若 `GET {base}/models` 返回 `supported_endpoints`（如 commandcode），按供应商模型级覆盖供应商协议集合。
 - 探测时机：保存/修改供应商连接信息时、服务启动时、TUI 手动「重新探测」；结果写入 `probe_cache`，启动时回填到配置。
 - TUI 供应商详情提供「r 刷新供应商」按钮；一次同时刷新协议探测、模型清单与用量，刷新成功时用本次 `/models` 结果整体覆盖模型清单与协议集合，失败时保留上次成功结果。
@@ -239,8 +239,10 @@ first_token_ms: int  // 未收到为 -1
 ### 9.5 熔断
 
 - 按「映射模型 × 供应商模型」维度（`(external_model, provider, model)`）计数：连续失败达阈值或 90s 窗口错误率 ≥ 0.6（样本 ≥ 10）→ 打开，冷却 60s。同一供应商模型在不同映射模型下是相互独立的熔断。
+- 冷却支持上游 `Retry-After`（秒或 `retry-after-ms`）；连续重开未成功时冷却指数退避（1x、2x、4x…，上限 30 分钟，`Retry-After` 上限 24 小时），成功后清零。
 - 冷却结束进入半开：放行 1 个探测请求，成功则关闭，失败则重新冷却。
-- 被熔断跳过的目标在 attempts 日志中记为 `outcome = "circuit_open"`（熔断跳过），与实际请求出错（`http_status` / `transport` / `timeout` 等）区分；日志列表状态列显示「熔断」，详情弹窗注明「熔断跳过（冷却中，未请求上游）」。
+- 被熔断跳过的目标在 attempts 日志中记为 `outcome = "circuit_open"`（熔断跳过），与实际请求出错（`http_status` / `transport` / `timeout` 等）区分；日志列表状态列显示「熔断」，详情弹窗注明「熔断跳过（冷却中，未请求上游）」。跳过不写入 requests.attempts / failover 统计。
+- 流式提交点后的失败把对应 attempt 的 outcome 改写为 `transport` / `timeout` / `cancelled`；请求仍为 200 但带 error_message，日志列表标为「流断」/「取消」，不算成功。
 - 状态在 TUI 实时显示：映射模型详情里每个目标一个四色圆点（灰=未请求、绿=正常、红=熔断、黄=半开校验）；供应商页显示汇总圆点（绿=所有目标健康、黄=有熔断/半开）。重启清零（不持久化）。
 
 ## 10. 日志

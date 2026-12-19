@@ -152,6 +152,8 @@ enum AttemptFailure {
         status: Option<i32>,
         outcome: &'static str,
         error: Option<String>,
+        /// Upstream `Retry-After` hint, if any, for the circuit cooldown.
+        retry_after: Option<Duration>,
     },
     /// Return this response to the client as-is.
     Passthrough(UpstreamResponse),
@@ -167,6 +169,8 @@ struct UpstreamResponse {
     status: StatusCode,
     headers: HeaderMap,
     body: Bytes,
+    /// Set for a non-transfer 4xx/5xx passed through to the client.
+    error_message: Option<String>,
 }
 
 /// The first content event was reached; the rest of the stream is committed.
@@ -179,6 +183,9 @@ struct StreamCommit {
     trailing: Bytes,
     upstream: reqwest::Response,
     first_token_ms: Option<i64>,
+    /// Outbound request JSON captured for `log_io_on_failure`, so a stream
+    /// that fails after the commit point can still record it.
+    request_body: Option<String>,
 }
 
 enum AttemptOutcome {
@@ -342,7 +349,9 @@ pub async fn execute(
                     trailing,
                     upstream,
                     first_token_ms,
+                    request_body,
                 } = *commit;
+                let response_headers_hint = response_header_hint(&commit_headers);
                 let commit = StreamCommit {
                     status: commit_status,
                     headers: HeaderMap::new(),
@@ -350,6 +359,7 @@ pub async fn execute(
                     trailing,
                     upstream,
                     first_token_ms,
+                    request_body: None,
                 };
                 state
                     .circuits
@@ -368,7 +378,6 @@ pub async fn execute(
                     request_body: None,
                     response_body: None,
                 });
-                log_attempts(&writer, ctx, &attempts);
                 let commit_info = CommitInfo {
                     ctx: ctx.clone(),
                     attempts: attempts.clone(),
@@ -378,6 +387,9 @@ pub async fn execute(
                     first_token_ms,
                     started: ctx.started_at_ms,
                     writer: writer.clone(),
+                    capture_io: target.log_io_on_failure,
+                    request_body,
+                    response_headers: response_headers_hint,
                 };
                 let receiver = spawn_stream_pump(
                     commit,
@@ -399,7 +411,7 @@ pub async fn execute(
                     model: target.model.clone(),
                     status_code: Some(response.status.as_u16() as i32),
                     outcome: "http_status",
-                    error_message: None,
+                    error_message: response.error_message.clone(),
                     first_token_ms: None,
                     duration_ms: duration,
                     request_body: attempt_io.as_ref().map(|io| io.request_body.clone()),
@@ -413,7 +425,7 @@ pub async fn execute(
                     Some(&target.provider),
                     Some(&target.model),
                     &attempts,
-                    None,
+                    response.error_message.as_deref(),
                     None,
                     None,
                     now_ms() - ctx.started_at_ms,
@@ -465,6 +477,7 @@ pub async fn execute(
                 status,
                 outcome,
                 error,
+                retry_after,
             }) => {
                 attempts.push(AttemptLog {
                     attempt: attempt_number,
@@ -478,11 +491,12 @@ pub async fn execute(
                     request_body: attempt_io.as_ref().map(|io| io.request_body.clone()),
                     response_body: attempt_io.as_ref().and_then(|io| io.response_body.clone()),
                 });
-                state
-                    .circuits
-                    .lock()
-                    .unwrap()
-                    .record_failure(&circuit_key, Instant::now(), error.clone());
+                state.circuits.lock().unwrap().record_failure_with_retry(
+                    &circuit_key,
+                    Instant::now(),
+                    error.clone(),
+                    retry_after,
+                );
                 if let Some(error) = error {
                     last_errors.push(format!("{}: {error}", target.provider));
                 }
@@ -579,6 +593,9 @@ async fn attempt_target(
         format!("{}{}", provider_base(provider, protocol), protocol.suffix())
     };
     let headers = crate::headers::outbound_headers(provider, protocol, inbound, "identity");
+    // Captured lazily (only stored if this target fails) so a stream that
+    // breaks after the commit point can still record the outgoing request.
+    let capture_request = capture_io.then(|| request_capture_text(&body));
     if scripts.has_request_script(&ctx.external_model) {
         let request_headers: Vec<(String, String)> = headers
             .iter()
@@ -612,6 +629,7 @@ async fn attempt_target(
                 error: request_decision
                     .error
                     .or_else(|| Some("request script matched".into())),
+                retry_after: None,
             });
         }
     }
@@ -622,7 +640,7 @@ async fn attempt_target(
     }
     let started = Instant::now();
     let send = request.send();
-    let response = if stream {
+    let mut response = if stream {
         // A stream is bounded at its first byte, not by a total timeout:
         // waiting for the headers counts as waiting for the first byte.
         match tokio::time::timeout(
@@ -637,6 +655,7 @@ async fn attempt_target(
                     status: None,
                     outcome: "timeout",
                     error: Some("first byte timeout".into()),
+                    retry_after: None,
                 });
             }
             Ok(Err(error)) => {
@@ -649,7 +668,8 @@ async fn attempt_target(
                 return Err(AttemptFailure::Transfer {
                     status: None,
                     outcome,
-                    error: Some(error.to_string()),
+                    error: Some(error_chain(&error)),
+                    retry_after: None,
                 });
             }
             Ok(Ok(response)) => response,
@@ -667,18 +687,22 @@ async fn attempt_target(
                 return Err(AttemptFailure::Transfer {
                     status: None,
                     outcome,
-                    error: Some(error.to_string()),
+                    error: Some(error_chain(&error)),
+                    retry_after: None,
                 });
             }
         }
     };
     let status = response.status();
+    let header_hint = response_header_hint(response.headers());
     if !status.is_success() {
         let code = status.as_u16();
+        let retry_after = parse_retry_after(response.headers());
         let text = response.text().await.unwrap_or_default();
         let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         let message =
             sse::extract_error_message(protocol, &parsed).unwrap_or_else(|| truncate(&text, 1024));
+        let error_message = format!("{code}: {message}");
         if is_transfer_status(config, code)
             || script_transfer(
                 state,
@@ -696,7 +720,8 @@ async fn attempt_target(
             return Err(AttemptFailure::Transfer {
                 status: Some(code as i32),
                 outcome: "http_status",
-                error: Some(format!("{code}: {message}")),
+                error: Some(error_message),
+                retry_after,
             });
         }
         record_failure_io(failure_io, capture_io, &body, Some(&text));
@@ -704,19 +729,34 @@ async fn attempt_target(
             status,
             headers: HeaderMap::new(),
             body: Bytes::from(text),
+            error_message: Some(error_message),
         }));
     }
 
     if !stream {
         let headers = response_headers(&response);
-        let bytes = match response.bytes().await {
+        let bytes = match read_body_to_end(
+            &mut response,
+            Duration::from_millis(config.server.stream_idle_timeout_ms),
+        )
+        .await
+        {
             Ok(bytes) => bytes,
-            Err(error) => {
-                record_failure_io(failure_io, capture_io, &body, None);
+            Err((message, is_timeout, partial)) => {
+                let partial_text = bytes_lossy(&partial);
+                let capture = if partial_text.is_empty() {
+                    format!("(no response body received; upstream headers: {header_hint})")
+                } else {
+                    partial_text
+                };
+                record_failure_io(failure_io, capture_io, &body, Some(&capture));
                 return Err(AttemptFailure::Transfer {
                     status: Some(status.as_u16() as i32),
-                    outcome: "transport",
-                    error: Some(error.to_string()),
+                    outcome: if is_timeout { "timeout" } else { "transport" },
+                    error: Some(format!(
+                        "{message} (upstream {status}, headers: {header_hint})"
+                    )),
+                    retry_after: None,
                 });
             }
         };
@@ -740,6 +780,7 @@ async fn attempt_target(
                     status: Some(200),
                     outcome: "script",
                     error: Some(message),
+                    retry_after: None,
                 }
             } else {
                 AttemptFailure::Stop {
@@ -771,6 +812,7 @@ async fn attempt_target(
                 status: Some(200),
                 outcome: "script",
                 error: decision.error.or_else(|| Some("script matched".into())),
+                retry_after: None,
             });
         }
         let usage = sse::extract_usage(protocol, &json);
@@ -779,6 +821,7 @@ async fn attempt_target(
                 status,
                 headers,
                 body: bytes,
+                error_message: None,
             },
             usage,
         });
@@ -792,27 +835,37 @@ async fn attempt_target(
     let mut trailing = Bytes::new();
     let mut first_token_ms: Option<i64> = None;
     let first_byte_deadline = Duration::from_millis(config.server.stream_first_byte_timeout_ms);
+    // Keep the raw SSE bytes seen so far for log_io_on_failure diagnostics.
+    let mut seen: Vec<u8> = Vec::new();
     loop {
         let chunk = match tokio::time::timeout(first_byte_deadline, upstream.chunk()).await {
             Err(_) => {
-                record_failure_io(failure_io, capture_io, &body, None);
+                let capture = capture_text(&seen, &header_hint);
+                record_failure_io(failure_io, capture_io, &body, Some(&capture));
                 return Err(AttemptFailure::Transfer {
                     status: Some(200),
                     outcome: "timeout",
                     error: Some("first byte timeout".into()),
+                    retry_after: None,
                 });
             }
             Ok(Err(error)) => {
-                record_failure_io(failure_io, capture_io, &body, None);
+                let capture = capture_text(&seen, &header_hint);
+                record_failure_io(failure_io, capture_io, &body, Some(&capture));
                 return Err(AttemptFailure::Transfer {
                     status: Some(200),
                     outcome: "transport",
-                    error: Some(error.to_string()),
+                    error: Some(format!(
+                        "{} (upstream {status}, headers: {header_hint})",
+                        error_chain(&error)
+                    )),
+                    retry_after: None,
                 });
             }
             Ok(Ok(None)) => break,
             Ok(Ok(Some(chunk))) => chunk,
         };
+        append_capture(&mut seen, &chunk);
         let mut committed = false;
         for (event, consumed) in splitter.push_with_offsets(&chunk) {
             match sse::classify(protocol, event.event.as_deref(), &event.data) {
@@ -843,12 +896,14 @@ async fn attempt_target(
                         },
                     );
                     // No script → transfer (default); script false → stop.
-                    record_failure_io(failure_io, capture_io, &body, Some(&body_text));
+                    let capture = capture_text(&seen, &header_hint);
+                    record_failure_io(failure_io, capture_io, &body, Some(&capture));
                     return Err(if !decision.from_script || decision.transfer {
                         AttemptFailure::Transfer {
                             status: Some(200),
                             outcome: "http_status",
                             error: Some(message),
+                            retry_after: None,
                         }
                     } else {
                         AttemptFailure::Stop {
@@ -872,6 +927,7 @@ async fn attempt_target(
         trailing,
         upstream,
         first_token_ms,
+        request_body: capture_request,
     })))
 }
 
@@ -935,16 +991,122 @@ fn record_failure_io(
         return;
     }
     *slot = Some(FailureIo {
-        request_body: truncate(
-            &serde_json::to_string_pretty(request).unwrap_or_else(|_| request.to_string()),
-            256 * 1024,
-        ),
+        request_body: request_capture_text(request),
         response_body: response.map(|text| truncate(text, 256 * 1024)),
     });
 }
 
+fn request_capture_text(request: &Value) -> String {
+    truncate(
+        &serde_json::to_string_pretty(request).unwrap_or_else(|_| request.to_string()),
+        256 * 1024,
+    )
+}
+
 fn bytes_lossy(bytes: &Bytes) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The full error chain, not just reqwest's outer Display line, so a log row
+/// says whether the failure was connect, TLS, reset or body decoding.
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        let text = err.to_string();
+        if parts.last().is_none_or(|last| last != &text) {
+            parts.push(text);
+        }
+        current = err.source();
+    }
+    parts.join(": ")
+}
+
+/// Compact upstream header summary attached to body-read error messages.
+fn response_header_hint(headers: &HeaderMap) -> String {
+    let mut parts = Vec::new();
+    for name in [
+        "content-type",
+        "content-length",
+        "content-encoding",
+        "transfer-encoding",
+        "retry-after",
+    ] {
+        if let Some(value) = headers.get(name)
+            && let Ok(value) = value.to_str()
+        {
+            parts.push(format!("{name}={value}"));
+        }
+    }
+    if parts.is_empty() {
+        "(none)".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// Parse integer `Retry-After` seconds (and millisecond variant) for the
+/// circuit cooldown. HTTP-date values are ignored rather than guessed.
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    if let Some(value) = headers
+        .get("retry-after-ms")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        return Some(Duration::from_millis(value));
+    }
+    headers
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+}
+
+const CAPTURE_LIMIT: usize = 256 * 1024;
+
+fn append_capture(buffer: &mut Vec<u8>, bytes: &[u8]) {
+    if buffer.len() >= CAPTURE_LIMIT {
+        return;
+    }
+    let take = (CAPTURE_LIMIT - buffer.len()).min(bytes.len());
+    buffer.extend_from_slice(&bytes[..take]);
+}
+
+fn capture_text(seen: &[u8], header_hint: &str) -> String {
+    if seen.is_empty() {
+        format!("(no response body received; upstream headers: {header_hint})")
+    } else {
+        String::from_utf8_lossy(seen).into_owned()
+    }
+}
+
+/// Read a non-streaming response body chunk by chunk so an error or idle
+/// timeout keeps the partial body for diagnostics and `log_io_on_failure`.
+async fn read_body_to_end(
+    response: &mut reqwest::Response,
+    idle: Duration,
+) -> Result<Bytes, (String, bool, Bytes)> {
+    let mut collected: Vec<u8> = Vec::new();
+    loop {
+        match tokio::time::timeout(idle, response.chunk()).await {
+            Err(_) => {
+                return Err((
+                    "body idle timeout".into(),
+                    true,
+                    Bytes::from(collected),
+                ));
+            }
+            Ok(Err(error)) => {
+                return Err((
+                    error_chain(&error),
+                    error.is_timeout(),
+                    Bytes::from(collected),
+                ));
+            }
+            Ok(Ok(Some(chunk))) => collected.extend_from_slice(&chunk),
+            Ok(Ok(None)) => return Ok(Bytes::from(collected)),
+        }
+    }
 }
 
 fn response_headers(response: &reqwest::Response) -> HeaderMap {
@@ -985,12 +1147,15 @@ struct CommitInfo {
     first_token_ms: Option<i64>,
     started: i64,
     writer: LogWriter,
+    capture_io: bool,
+    request_body: Option<String>,
+    response_headers: String,
 }
 
 /// Deliver the buffered events, then the rest of the upstream stream.
 fn spawn_stream_pump(
     commit: StreamCommit,
-    info: CommitInfo,
+    mut info: CommitInfo,
     protocol: Protocol,
     idle_timeout_ms: u64,
 ) -> tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>> {
@@ -1003,7 +1168,10 @@ fn spawn_stream_pump(
             ..
         } = commit;
         let mut usage = Usage::default();
-        let mut error_message: Option<String> = None;
+        let mut failure: Option<(&'static str, String)> = None;
+        // Raw SSE bytes delivered so far; only stored if this stream fails
+        // after the commit point and the target has log_io_on_failure.
+        let mut response_capture: Vec<u8> = Vec::new();
         for event in buffered {
             if let Ok(json) = serde_json::from_str::<Value>(&event.data)
                 && let Some(event_usage) = sse::extract_usage(protocol, &json)
@@ -1011,29 +1179,34 @@ fn spawn_stream_pump(
                 usage.merge(event_usage);
             }
             let bytes = render_event(&event);
+            append_capture(&mut response_capture, &bytes);
             if tx.send(Ok(bytes)).await.is_err() {
-                error_message = Some("client disconnected".into());
+                failure = Some(("cancelled", "client disconnected".into()));
                 break;
             }
         }
-        if !trailing.is_empty() && tx.send(Ok(trailing.clone())).await.is_err() {
-            error_message = Some("client disconnected".into());
+        if failure.is_none() && !trailing.is_empty() {
+            append_capture(&mut response_capture, &trailing);
+            if tx.send(Ok(trailing.clone())).await.is_err() {
+                failure = Some(("cancelled", "client disconnected".into()));
+            }
         }
         let mut splitter = SseSplitter::new();
         let idle = Duration::from_millis(idle_timeout_ms);
-        while error_message.is_none() {
+        while failure.is_none() {
             let chunk = match tokio::time::timeout(idle, upstream.chunk()).await {
                 Err(_) => {
-                    error_message = Some("stream idle timeout".into());
                     let _ = tx
                         .send(Err(std::io::Error::other("stream idle timeout")))
                         .await;
+                    failure = Some(("timeout", "stream idle timeout".into()));
                     break;
                 }
                 Ok(chunk) => chunk,
             };
             match chunk {
                 Ok(Some(chunk)) => {
+                    append_capture(&mut response_capture, &chunk);
                     for event in splitter.push(&chunk) {
                         if let Ok(json) = serde_json::from_str::<Value>(&event.data)
                             && let Some(event_usage) = sse::extract_usage(protocol, &json)
@@ -1042,18 +1215,42 @@ fn spawn_stream_pump(
                         }
                     }
                     if tx.send(Ok(chunk)).await.is_err() {
-                        error_message = Some("client disconnected".into());
+                        failure = Some(("cancelled", "client disconnected".into()));
                     }
                 }
                 Ok(None) => break,
                 Err(error) => {
-                    error_message = Some(error.to_string());
+                    failure = Some((
+                        "transport",
+                        format!(
+                            "{} (upstream {}, headers: {})",
+                            error_chain(&error),
+                            info.status,
+                            info.response_headers
+                        ),
+                    ));
                     break;
                 }
             }
         }
         drop(tx);
+        // An attempt that already committed can still end in a post-commit
+        // stream error: reflect that on its attempt row and capture I/O.
+        let error_message = failure.as_ref().map(|(_, message)| message.clone());
+        if let Some((outcome, message)) = failure
+            && let Some(attempt) = info.attempts.last_mut()
+        {
+            attempt.outcome = outcome;
+            attempt.error_message = Some(message);
+            attempt.duration_ms = now_ms() - info.started;
+            if info.capture_io {
+                attempt.request_body = info.request_body.clone();
+                attempt.response_body =
+                    Some(capture_text(&response_capture, &info.response_headers));
+            }
+        }
         let usage = (!usage.is_empty()).then_some(usage);
+        log_attempts(&info.writer, &info.ctx, &info.attempts);
         write_request(
             &info.writer,
             &info.ctx,
@@ -1117,6 +1314,12 @@ fn write_request(
     first_token_ms: Option<i64>,
     duration_ms: i64,
 ) {
+    // Circuit-open rows explain a skipped target; they are not upstream
+    // attempts and must not inflate attempts/failover statistics.
+    let real_attempts = attempts
+        .iter()
+        .filter(|attempt| attempt.outcome != "circuit_open")
+        .count();
     writer.request(&RequestRecord {
         request_id: ctx.request_id.clone(),
         started_at_ms: ctx.started_at_ms,
@@ -1126,8 +1329,8 @@ fn write_request(
         status_code: status,
         final_provider: provider.map(str::to_string),
         final_model: model.map(str::to_string),
-        attempts: attempts.len() as u32,
-        failover: attempts.len() > 1,
+        attempts: real_attempts as u32,
+        failover: real_attempts > 1,
         input_tokens: usage.and_then(|u| u.input_tokens),
         output_tokens: usage.and_then(|u| u.output_tokens),
         cache_read_tokens: usage.and_then(|u| u.cache_read_tokens),
@@ -1153,6 +1356,20 @@ pub type SharedScripts = Arc<arc_swap::ArcSwap<Scripts>>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_retry_after_seconds_and_milliseconds() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(parse_retry_after(&headers), None);
+        headers.insert("retry-after", "90".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(90)));
+        headers.remove("retry-after");
+        headers.insert("retry-after-ms", "1500".parse().unwrap());
+        assert_eq!(
+            parse_retry_after(&headers),
+            Some(Duration::from_millis(1500))
+        );
+    }
 
     #[test]
     fn identifies_all_supported_clients_and_opencode_sessions() {

@@ -34,10 +34,17 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: SharedConfig, logs: LogStore) -> Self {
-        let failover = config.load().failover.clone();
+        let snapshot = config.load();
+        let failover = snapshot.failover.clone();
+        let connect_timeout = std::time::Duration::from_millis(
+            snapshot.server.connect_timeout_ms.max(1),
+        );
         Self {
             config,
-            http: reqwest::Client::builder().build().expect("reqwest client"),
+            http: reqwest::Client::builder()
+                .connect_timeout(connect_timeout)
+                .build()
+                .expect("reqwest client"),
             logs: Arc::new(logs),
             circuits: Arc::new(Mutex::new(Circuits::new(&failover))),
             scripts: Arc::new(arc_swap::ArcSwap::from_pointee(Scripts::default())),

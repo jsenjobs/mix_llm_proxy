@@ -64,6 +64,11 @@ pub struct TargetHealth {
     pub cooldown_left: Option<Duration>,
 }
 
+/// Cap for exponential cooldown growth when a half-open probe keeps failing.
+const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
+/// Cap for an upstream-supplied `Retry-After` in case it is absurdly large.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(24 * 3600);
+
 #[derive(Debug, Default)]
 struct Entry {
     has_outcome: bool,
@@ -72,6 +77,9 @@ struct Entry {
     window: Vec<(Instant, bool)>,
     open_until: Option<Instant>,
     probing: bool,
+    /// How many times in a row this circuit has opened without a success in
+    /// between; drives the exponential cooldown backoff.
+    reopens: u32,
     last_error: Option<String>,
 }
 
@@ -127,6 +135,7 @@ impl Circuits {
         entry.consecutive_failures = 0;
         entry.open_until = None;
         entry.probing = false;
+        entry.reopens = 0;
         entry.last_error = None;
         entry
             .window
@@ -135,6 +144,20 @@ impl Circuits {
     }
 
     pub fn record_failure(&mut self, key: &TargetKey, now: Instant, error: Option<String>) {
+        self.record_failure_with_retry(key, now, error, None);
+    }
+
+    /// Record a failed attempt. `retry_after` (from an upstream header) and
+    /// repeated reopens extend the cooldown: 1x, 2x, 4x ... capped, so a
+    /// long-lived outage (quota exhausted for a day) is not probed every
+    /// base cooldown.
+    pub fn record_failure_with_retry(
+        &mut self,
+        key: &TargetKey,
+        now: Instant,
+        error: Option<String>,
+        retry_after: Option<Duration>,
+    ) {
         let entry = self.entries.entry(key.clone()).or_default();
         entry.has_outcome = true;
         entry.consecutive_failures += 1;
@@ -157,7 +180,14 @@ impl Circuits {
             }
         };
         if consecutive || rate {
-            entry.open_until = Some(now + self.cooldown);
+            entry.reopens = entry.reopens.saturating_add(1);
+            let shift = (entry.reopens - 1).min(4);
+            let backoff = self.cooldown.saturating_mul(1u32 << shift).min(MAX_BACKOFF);
+            let cooldown = retry_after
+                .unwrap_or(Duration::ZERO)
+                .min(MAX_RETRY_AFTER)
+                .max(backoff);
+            entry.open_until = Some(now + cooldown);
             entry.probing = false;
         }
     }
@@ -248,16 +278,25 @@ mod tests {
         assert_eq!(circuits.state(&key, after_cooldown), CircuitView::HalfOpen);
         assert!(!circuits.is_open(&key, after_cooldown));
         assert!(circuits.is_open(&key, after_cooldown));
-        // Probe failed: open again.
+        // Probe failed: open again, now with a doubled cooldown (2 * 60s).
         circuits.record_failure(&key, after_cooldown, None);
         assert!(circuits.is_open(&key, after_cooldown + Duration::from_secs(1)));
-        // Probe succeeded after the next cooldown: closed.
-        let later = after_cooldown + Duration::from_secs(61);
+        let later = after_cooldown + Duration::from_secs(121);
         assert_eq!(circuits.state(&key, later), CircuitView::HalfOpen);
         assert!(!circuits.is_open(&key, later));
         circuits.record_success(&key, later);
         assert_eq!(circuits.state(&key, later), CircuitView::Closed);
         assert!(!circuits.is_open(&key, later + Duration::from_secs(1)));
+        // A success resets the backoff for the next outage.
+        for i in 0..4 {
+            circuits.record_failure(&key, later + Duration::from_secs(2 + i), None);
+        }
+        assert!(circuits.is_open(&key, later + Duration::from_secs(6)));
+        let first_until = later + Duration::from_secs(5) + Duration::from_secs(60);
+        assert_eq!(
+            circuits.state(&key, later + Duration::from_secs(6)),
+            CircuitView::Open { until: first_until }
+        );
     }
 
     #[test]
@@ -283,6 +322,47 @@ mod tests {
         // The 10th sample: 7/10 failures exceed the 0.6 rate.
         circuits.record_failure(&key, start + Duration::from_secs(9), None);
         assert!(circuits.is_open(&key, start + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn repeated_reopens_back_off_and_retry_after_extends_cooldown() {
+        let mut circuits = Circuits::new(&config());
+        let start = Instant::now();
+        let key = key();
+        // First open: base 60s.
+        for i in 0..4 {
+            circuits.record_failure(&key, start + Duration::from_secs(i), Some("429".into()));
+        }
+        let until = |c: &Circuits, now: Instant| match c.state(&key, now) {
+            CircuitView::Open { until } => until.duration_since(now),
+            other => panic!("expected open, got {other:?}"),
+        };
+        assert_eq!(until(&circuits, start + Duration::from_secs(5)), Duration::from_secs(58));
+        // Probe fails at t=70 -> second open is 120s (t=190).
+        let t = start + Duration::from_secs(70);
+        assert_eq!(circuits.state(&key, t), CircuitView::HalfOpen);
+        circuits.record_failure(&key, t, Some("429".into()));
+        assert_eq!(until(&circuits, t), Duration::from_secs(120));
+        // A Retry-After larger than the backoff wins (here 1000s).
+        let t2 = t + Duration::from_secs(120);
+        assert_eq!(circuits.state(&key, t2), CircuitView::HalfOpen);
+        circuits.record_failure_with_retry(
+            &key,
+            t2,
+            Some("429".into()),
+            Some(Duration::from_secs(1000)),
+        );
+        assert_eq!(until(&circuits, t2), Duration::from_secs(1000));
+        // A success resets the reopen counter.
+        let t3 = t2 + Duration::from_secs(1000);
+        circuits.record_success(&key, t3);
+        for i in 0..4 {
+            circuits.record_failure(&key, t3 + Duration::from_secs(i), None);
+        }
+        assert_eq!(
+            until(&circuits, t3 + Duration::from_secs(5)),
+            Duration::from_secs(58)
+        );
     }
 
     #[test]

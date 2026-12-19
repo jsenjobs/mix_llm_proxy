@@ -174,15 +174,24 @@ pub fn detail_modal(
             text(crate::format::optional_tokens(row.reasoning_tokens)).text_size(px(12.0)),
         ));
     }
+    let skipped_targets = attempts
+        .iter()
+        .filter(|attempt| attempt.outcome == "circuit_open")
+        .count();
     body = body.child(components::key_value(
         "尝试",
         text(format!(
-            "{} 次{}",
+            "{} 次{}{}",
             row.attempts,
             if row.failover {
                 " · 发生故障转移"
             } else {
                 " · 无故障转移"
+            },
+            if skipped_targets > 0 {
+                format!(" · 熔断跳过 {skipped_targets} 个目标")
+            } else {
+                String::new()
             }
         ))
         .text_size(px(12.0)),
@@ -221,12 +230,14 @@ pub fn detail_modal(
         // A circuit-open attempt was skipped without touching the upstream:
         // it is neither a failure (red) nor a success (green).
         let circuit_skipped = attempt.outcome == "circuit_open";
-        let succeeded = attempt.outcome == "ok"
-            || attempt
-                .status_code
-                .is_some_and(|code| code > 0 && code < 400);
+        let cancelled = attempt.outcome == "cancelled";
+        // A stream that broke after commit still has status 200; only an
+        // explicit success outcome counts as succeeded.
+        let succeeded = matches!(attempt.outcome.as_str(), "success" | "ok");
         let badge_tone = if circuit_skipped {
             Tone::HalfOpen
+        } else if cancelled {
+            Tone::Muted
         } else if succeeded {
             Tone::Good
         } else {
@@ -286,7 +297,7 @@ pub fn detail_modal(
             .child(
                 text(error_text)
                     .text_size(px(11.0))
-                    .text_color(if succeeded || circuit_skipped {
+                    .text_color(if succeeded || circuit_skipped || cancelled {
                         nsh_base::theme().muted_foreground
                     } else {
                         nsh_base::theme().destructive

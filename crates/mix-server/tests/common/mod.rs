@@ -45,6 +45,12 @@ pub enum Reply {
         delay: Duration,
         chunks: Vec<String>,
     },
+    /// Emits the chunks, then fails the response body stream (simulates an
+    /// upstream connection dropping mid-body).
+    BrokenStream {
+        content_type: &'static str,
+        chunks: Vec<String>,
+    },
     Sleep {
         delay: Duration,
     },
@@ -122,6 +128,10 @@ async fn handler(
             .into_response(),
         Reply::Sse { chunks } => sse(chunks, None),
         Reply::SseDelayed { delay, chunks } => sse(chunks, Some(delay)),
+        Reply::BrokenStream {
+            content_type,
+            chunks,
+        } => broken_stream(chunks, content_type),
         Reply::Sleep { delay } => {
             tokio::time::sleep(delay).await;
             axum::Json(serde_json::json!({"ok": true})).into_response()
@@ -144,6 +154,35 @@ fn sse(chunks: Vec<String>, delay: Option<Duration>) -> Response {
     Response::builder()
         .status(200)
         .header("content-type", "text/event-stream")
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap()
+}
+
+fn broken_stream(chunks: Vec<String>, content_type: &'static str) -> Response {
+    let stream = futures_util::stream::unfold(
+        (chunks.into_iter(), false),
+        |(mut chunks, failed)| async move {
+            // A small pause lets hyper flush the response headers / earlier
+            // chunks before the body stream fails.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            if let Some(chunk) = chunks.next() {
+                return Some((
+                    Ok::<_, std::io::Error>(Bytes::from(chunk)),
+                    (chunks, failed),
+                ));
+            }
+            if !failed {
+                return Some((
+                    Err(std::io::Error::other("upstream body aborted")),
+                    (chunks, true),
+                ));
+            }
+            None
+        },
+    );
+    Response::builder()
+        .status(200)
+        .header("content-type", content_type)
         .body(axum::body::Body::from_stream(stream))
         .unwrap()
 }
