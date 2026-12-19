@@ -4,7 +4,8 @@ use serde_json::{Map, Value};
 
 use super::{
     AgentKind, ROUTE_NAME, TakeoverError, TakeoverPaths, TakeoverStatus, backup,
-    gateway_profile_base, inbound_token, read_to_string, takeover_config, write_atomic,
+    gateway_profile_base, inbound_token, mapped_context_window, read_to_string, takeover_config,
+    write_atomic,
 };
 use crate::config::{AgentConfig, Config};
 
@@ -13,7 +14,14 @@ fn route_models(config: &Config, profile: &AgentConfig) -> Vec<Value> {
         .mapped_models
         .iter()
         .filter(|name| config.mapped_models.contains_key(*name))
-        .map(|name| serde_json::json!({"id": name, "provider": ROUTE_NAME, "name": name}))
+        .map(|name| {
+            serde_json::json!({
+                "id": name,
+                "provider": ROUTE_NAME,
+                "name": name,
+                "contextWindow": mapped_context_window(config, name),
+            })
+        })
         .collect()
 }
 

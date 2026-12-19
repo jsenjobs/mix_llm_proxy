@@ -4,7 +4,8 @@ use serde_yaml::{Mapping, Value};
 
 use super::{
     AgentKind, ROUTE_NAME, TakeoverError, TakeoverPaths, TakeoverStatus, backup,
-    gateway_profile_base, inbound_token, read_to_string, takeover_config, write_atomic,
+    gateway_profile_base, inbound_token, mapped_context_window, read_to_string, takeover_config,
+    write_atomic,
 };
 use crate::config::{AgentConfig, Config};
 
@@ -16,10 +17,13 @@ fn route_models(config: &Config, profile: &AgentConfig) -> Value {
         }
         models.insert(
             Value::String(name.clone()),
-            Value::Mapping(Mapping::from_iter([(
-                Value::String("name".into()),
-                Value::String(name.clone()),
-            )])),
+            Value::Mapping(Mapping::from_iter([
+                (Value::String("name".into()), Value::String(name.clone())),
+                (
+                    Value::String("context_window".into()),
+                    Value::from(mapped_context_window(config, name)),
+                ),
+            ])),
         );
     }
     Value::Mapping(models)

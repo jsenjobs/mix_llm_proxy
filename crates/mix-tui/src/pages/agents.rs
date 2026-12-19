@@ -6,7 +6,9 @@ use std::rc::Rc;
 use nsh_core::prelude::*;
 
 use crate::app::{Page, Pane, Ui, state};
-use crate::components::{self, RowSelection, Tone, badge, empty, key_value, list_row};
+use crate::components::{
+    self, RowSelection, Tone, badge, empty, key_value, key_value_lines, list_row,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HarnessRef {
@@ -249,9 +251,9 @@ fn detail_panel(ui: Rc<Ui>) -> impl IntoElement {
         };
         let named = has_named_roles(selected.kind);
         let models = if profile.mapped_models.is_empty() {
-            "—".to_string()
+            vec!["—".to_string()]
         } else {
-            profile.mapped_models.join("  ·  ")
+            profile.mapped_models.clone()
         };
         let roles = selected
             .kind
@@ -265,8 +267,7 @@ fn detail_panel(ui: Rc<Ui>) -> impl IntoElement {
                     .unwrap_or("未映射");
                 format!("{} → {}", role_label(role), value)
             })
-            .collect::<Vec<_>>()
-            .join("    ");
+            .collect::<Vec<_>>();
         let default_model = profile
             .roles
             .get("default")
@@ -296,25 +297,22 @@ fn detail_panel(ui: Rc<Ui>) -> impl IntoElement {
             ));
         if named {
             body = body
-                .child(key_value(
+                .child(key_value_lines(
                     "角色映射",
-                    text(roles)
-                        .text_size(px(12.0))
-                        .text_color(nsh_base::theme().foreground),
+                    roles,
+                    nsh_base::theme().foreground,
                 ))
-                .child(key_value(
+                .child(key_value_lines(
                     "暴露模型",
-                    text(models)
-                        .text_size(px(12.0))
-                        .text_color(nsh_base::theme().foreground),
+                    models,
+                    nsh_base::theme().foreground,
                 ));
         } else {
             body = body
-                .child(key_value(
+                .child(key_value_lines(
                     "暴露模型",
-                    text(models)
-                        .text_size(px(12.0))
-                        .text_color(nsh_base::theme().foreground),
+                    models,
+                    nsh_base::theme().foreground,
                 ))
                 .child(key_value(
                     "默认模型",

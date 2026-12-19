@@ -58,7 +58,7 @@ fn managed_document(original: &str, config: &Config) -> Result<String, TakeoverE
             entry["name"] = value(ROUTE_NAME);
             entry["api_key"] = value(inbound_token(config));
             entry["api_backend"] = value("responses");
-            entry["context_window"] = value(mapped.context_window.unwrap_or(128_000) as i64);
+            entry["context_window"] = value(mapped.context_window_or_default() as i64);
             entries[&alias(model)] = Item::Table(entry);
         }
     }

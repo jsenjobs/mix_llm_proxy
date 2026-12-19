@@ -54,7 +54,7 @@ fn managed_document(original: &str, config: &Config) -> Result<String, TakeoverE
             let mut entry = Table::new();
             entry["provider"] = value(ROUTE_NAME);
             entry["model"] = value(model);
-            entry["max_context_size"] = value(mapped.context_window.unwrap_or(128_000) as i64);
+            entry["max_context_size"] = value(mapped.context_window_or_default() as i64);
             models[&alias(model)] = Item::Table(entry);
         }
     }

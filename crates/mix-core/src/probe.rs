@@ -52,40 +52,45 @@ pub struct UsageTier {
 }
 
 impl UsageReport {
-    pub fn summary(&self) -> String {
+    /// One line per reported window (5h / weekly / monthly ...), so a detail
+    /// panel can show each window on its own row.
+    pub fn summary_lines(&self) -> Vec<String> {
         if self.tiers.is_empty() {
-            return self.lines.join(" · ");
+            return self.lines.clone();
         }
-        self.tiers
-            .iter()
-            .map(|tier| {
-                let mut text = tier.label.clone();
-                if let Some(percent) = tier.used_percent {
-                    text.push_str(&format!(" 已用 {percent:.0}%"));
-                }
-                if let (Some(used), Some(total)) = (tier.used, tier.total) {
-                    text.push_str(&format!(
-                        " ({}{:.2}/{}{:.2})",
-                        tier.unit.as_deref().unwrap_or(""),
-                        used,
-                        tier.unit.as_deref().unwrap_or(""),
-                        total
-                    ));
-                }
-                if let Some(reset) = tier.resets_at_ms {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|time| time.as_millis() as i64)
-                        .unwrap_or(0);
-                    if reset > now {
-                        text.push_str(&format!(" · {}", reset_countdown(reset - now)));
-                    }
-                }
-                text
-            })
-            .collect::<Vec<_>>()
-            .join(" · ")
+        self.tiers.iter().map(tier_line).collect()
     }
+
+    /// A single-line summary for status messages.
+    pub fn summary(&self) -> String {
+        self.summary_lines().join(" · ")
+    }
+}
+
+fn tier_line(tier: &UsageTier) -> String {
+    let mut text = tier.label.clone();
+    if let Some(percent) = tier.used_percent {
+        text.push_str(&format!(" 已用 {percent:.0}%"));
+    }
+    if let (Some(used), Some(total)) = (tier.used, tier.total) {
+        text.push_str(&format!(
+            " ({}{:.2}/{}{:.2})",
+            tier.unit.as_deref().unwrap_or(""),
+            used,
+            tier.unit.as_deref().unwrap_or(""),
+            total
+        ));
+    }
+    if let Some(reset) = tier.resets_at_ms {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|time| time.as_millis() as i64)
+            .unwrap_or(0);
+        if reset > now {
+            text.push_str(&format!(" · {}", reset_countdown(reset - now)));
+        }
+    }
+    text
 }
 
 fn reset_countdown(remaining_ms: i64) -> String {
@@ -109,6 +114,9 @@ pub async fn probe_usage(p: &Provider, client: &reqwest::Client) -> Option<Usage
         return Some(report);
     }
     if let Some(report) = probe_opencode_go_usage(p, client, base).await {
+        return Some(report);
+    }
+    if let Some(report) = probe_r4_usage(p, client, base).await {
         return Some(report);
     }
     for path in USAGE_PATHS {
@@ -334,6 +342,99 @@ async fn command_code_get(
         .error_for_status()?
         .json::<serde_json::Value>()
         .await
+}
+
+/// r4 exposes `GET /cli/usage` (relative to the provider base, e.g.
+/// `https://api.r4.codes/v1/cli/usage`): today's spend plus a trailing daily
+/// series and per-model breakdown. The key is scoped to the r4 gateway, so the
+/// request goes to the endpoint only and never leaks to other hosts.
+async fn probe_r4_usage(p: &Provider, client: &reqwest::Client, base: &str) -> Option<UsageReport> {
+    if !r4_base(base) {
+        return None;
+    }
+    let root = if base.ends_with("/v1") {
+        base.to_string()
+    } else {
+        format!("{base}/v1")
+    };
+    let response = client
+        .get(format!("{root}/cli/usage"))
+        .timeout(PROBE_TIMEOUT)
+        .header("authorization", format!("Bearer {}", p.api_key))
+        .header("accept", "application/json")
+        .header("user-agent", user_agent())
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body = response.json::<serde_json::Value>().await.ok()?;
+    parse_r4_usage(&body)
+}
+
+fn parse_r4_usage(body: &serde_json::Value) -> Option<UsageReport> {
+    let today = body.get("today")?;
+    let spent = numeric(today.get("charged_usd_total"))?;
+    let requests = numeric(today.get("request_count"));
+    let tokens = numeric(today.get("prompt_tokens_total"))
+        .zip(numeric(today.get("completion_tokens_total")))
+        .map(|(prompt, completion)| prompt + completion);
+    let resets_at_ms = body
+        .get("refresh_after_ms")
+        .and_then(|value| value.as_i64())
+        .filter(|ms| *ms > 0)
+        .and_then(|ms| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|now| now.as_millis() as i64 + ms)
+        });
+    let mut detail = format!("今日 ${spent:.4}");
+    if let Some(requests) = requests {
+        detail.push_str(&format!(" · {requests:.0} 次请求"));
+    }
+    if let Some(tokens) = tokens {
+        detail.push_str(&format!(" · {tokens:.0} tokens"));
+    }
+    let mut tiers = vec![UsageTier {
+        label: detail,
+        resets_at_ms,
+        ..UsageTier::default()
+    }];
+    let series = body
+        .get("series")
+        .and_then(|value| value.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|point| {
+                    let bucket = point.get("bucket")?.as_str()?;
+                    let dollars = numeric(point.get("charged_usd_total"))?;
+                    Some((bucket.to_string(), dollars))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if series.len() >= 2 {
+        let week: f64 = series.iter().map(|(_, dollars)| *dollars).sum();
+        tiers.push(UsageTier {
+            label: format!("近{}天 ${week:.2}", series.len()),
+            ..UsageTier::default()
+        });
+    }
+    usage_report_from_tiers(tiers)
+}
+
+fn r4_base(base: &str) -> bool {
+    let authority = base
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(base)
+        .split('/')
+        .next()
+        .unwrap_or("");
+    authority.eq_ignore_ascii_case("api.r4.codes")
 }
 
 fn usage_report_from_tiers(tiers: Vec<UsageTier>) -> Option<UsageReport> {
@@ -673,5 +774,44 @@ mod tests {
         assert_eq!(report.tiers[2].used_percent, Some(70.0));
         assert_eq!(report.tiers[2].used, Some(7.0));
         assert_eq!(report.tiers[2].total, Some(10.0));
+    }
+
+    #[test]
+    fn parses_r4_today_and_series() {
+        let body = serde_json::json!({
+            "day": "2026-12-19",
+            "refresh_after_ms": 59_570_803,
+            "today": {
+                "request_count": 2975,
+                "charged_usd_total": "0.594461",
+                "prompt_tokens_total": 382_821_155,
+                "completion_tokens_total": 1_963_149
+            },
+            "series": [
+                {"bucket": "2026-12-18", "charged_usd_total": "0.694420"},
+                {"bucket": "2026-12-19", "charged_usd_total": "0.594461"}
+            ]
+        });
+        let report = parse_r4_usage(&body).unwrap();
+        assert_eq!(report.tiers.len(), 2);
+        assert!(
+            report.tiers[0].label.starts_with("今日 $0.5945"),
+            "{}",
+            report.tiers[0].label
+        );
+        assert!(report.tiers[0].label.contains("2975 次请求"));
+        assert_eq!(report.tiers[1].label, "近2天 $1.29");
+        assert!(report.resets_at_ms.is_some());
+        let summary = report.summary();
+        assert!(summary.contains("今日 $0.5945"), "{summary}");
+        assert!(summary.contains("近2天 $1.29"), "{summary}");
+    }
+
+    #[test]
+    fn r4_probe_only_targets_the_r4_gateway() {
+        assert!(r4_base("https://api.r4.codes/v1"));
+        assert!(r4_base("https://API.R4.CODES/v1/"));
+        assert!(!r4_base("https://api.r4.codes.evil.example/v1"));
+        assert!(!r4_base("https://opencode.ai/zen/go"));
     }
 }

@@ -86,7 +86,11 @@ fn managed_document(original: &str, config: &Config) -> Result<String, TakeoverE
         }
     }
     doc["model_provider"] = value(ROUTE_NAME);
-    if let Some(model) = profile.roles.get("default") {
+    if let Some(model) = profile
+        .roles
+        .get("default")
+        .or_else(|| profile.mapped_models.first())
+    {
         doc["model"] = value(model.clone());
     }
     let mut output = String::new();

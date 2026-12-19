@@ -211,6 +211,34 @@ fn has(contents: &str, phrase: &str) -> bool {
     phrase.chars().all(|c| contents.contains(c))
 }
 
+/// The visible text of each terminal row, used to assert vertical layout.
+fn rows(terminal: &Terminal<TestBackend>) -> Vec<String> {
+    let buffer = terminal.backend().buffer();
+    (0..usize::from(buffer.area.height))
+        .map(|y| {
+            (0..usize::from(buffer.area.width))
+                .map(|x| buffer.content()[y * usize::from(buffer.area.width) + x].symbol())
+                .collect()
+        })
+        .collect()
+}
+
+/// The first row whose characters include `phrase`; loose, so it is only
+/// safe for a phrase that is unique on screen.
+fn row_with(rows: &[String], phrase: &str) -> usize {
+    rows.iter()
+        .position(|row| has(row, phrase))
+        .unwrap_or_else(|| panic!("missing {phrase:?} in {rows:?}"))
+}
+
+/// The first row whose squeezed text contains `phrase` contiguously; for
+/// ASCII tokens that must not match scattered characters on another row.
+fn row_with_exact(rows: &[String], phrase: &str) -> usize {
+    rows.iter()
+        .position(|row| squeeze(row).contains(phrase))
+        .unwrap_or_else(|| panic!("missing exact {phrase:?} in {rows:?}"))
+}
+
 /// Floating dialogs leave the page visible on the same rows. A phrase inside
 /// the card is a subsequence of the row once whitespace and frame glyphs are
 /// removed, not necessarily one contiguous run.
@@ -451,6 +479,97 @@ fn provider_edit_writes_back_to_the_draft() {
         assert!(Instant::now() < deadline, "editor never closed: {contents}");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn provider_usage_windows_render_one_per_line_with_a_top_aligned_label() {
+    let _serial = lock();
+    let dir = tempfile::tempdir().unwrap();
+    // Seed the probe cache before the UI loads it.
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let connection = rusqlite::Connection::open(data.join("mix-llm-proxy.db")).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS probe_cache (
+                provider TEXT PRIMARY KEY,
+                report TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+    let tier = |label: &str, percent: f64| mix_core::probe::UsageTier {
+        label: label.into(),
+        used_percent: Some(percent),
+        remaining_percent: Some(100.0 - percent),
+        ..Default::default()
+    };
+    let report = mix_core::probe::ProbeReport {
+        usage: Some(mix_core::probe::UsageReport {
+            tiers: vec![tier("5小时", 12.0), tier("本周", 34.0), tier("本月", 56.0)],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    connection
+        .execute(
+            "INSERT INTO probe_cache (provider, report, updated_at) VALUES (?1, ?2, ?3)",
+            rusqlite::params!["opendesign", serde_json::to_string(&report).unwrap(), 0_i64],
+        )
+        .unwrap();
+    drop(connection);
+
+    let (mut view, _rx, mut terminal) = surface(dir.path());
+    draw_until(&mut view, &mut terminal, "概览");
+    press(&mut view, "down"); // providers page: commandcode selected
+    press(&mut view, "right"); // page list
+    press(&mut view, "down"); // opendesign holds the seeded usage
+    press(&mut view, "right"); // detail
+    draw_until(&mut view, &mut terminal, "5小时");
+    let rows = rows(&terminal);
+    let label = row_with(&rows, "用量");
+    let five_hours = row_with(&rows, "5小时");
+    let week = row_with(&rows, "本周");
+    let month = row_with(&rows, "本月");
+    // The label sits beside the first window, not centered on the block.
+    assert_eq!(label, five_hours, "{rows:?}");
+    assert!(five_hours < week, "{rows:?}");
+    assert!(week < month, "{rows:?}");
+}
+
+#[test]
+fn harness_roles_and_models_render_one_per_line_with_a_top_aligned_label() {
+    let _serial = lock();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut view, _rx, mut terminal) = surface(dir.path());
+    draw_until(&mut view, &mut terminal, "概览");
+    press(&mut view, "4"); // Harness page
+    draw_until(&mut view, &mut terminal, "codex/default");
+    press(&mut view, "right");
+    press(&mut view, "down"); // claude/default (fixed roles)
+    press(&mut view, "right");
+    draw_until(&mut view, &mut terminal, "角色映射");
+    let rows = rows(&terminal);
+    // Chinese labels may carry wide-glyph debris; ASCII tokens are unique.
+    let roles_label = row_with(&rows, "角色映射");
+    let sonnet = row_with_exact(&rows, "sonnet");
+    let opus = row_with_exact(&rows, "opus");
+    let fable = row_with_exact(&rows, "fable");
+    let haiku = row_with_exact(&rows, "haiku");
+    // The label shares its row with the first role (`默认`), not the block.
+    assert_eq!(roles_label + 1, sonnet, "{rows:?}");
+    let role_rows = [sonnet, opus, fable, haiku];
+    for pair in role_rows.windows(2) {
+        assert!(pair[0] < pair[1], "{rows:?}");
+    }
+    let models_label = row_with(&rows, "暴露模型");
+    // The model name also appears in the sonnet role line, so pin it to the
+    // row that carries the label instead of the first row that mentions it.
+    assert!(models_label > haiku, "{rows:?}");
+    assert!(
+        squeeze(&rows[models_label]).contains("deepseek-v4.1-flash"),
+        "{rows:?}"
+    );
 }
 
 #[test]
@@ -776,7 +895,9 @@ fn harness_model_chooser_shows_only_selected_models() {
         .get("deepseek-v4.1-flash")
         .unwrap()
         .clone();
-    initial.mapped_models.insert("second-model".into(), template);
+    initial
+        .mapped_models
+        .insert("second-model".into(), template);
     let codex = initial.agents.get_mut("codex").unwrap();
     codex.configs[0].status = mix_core::config::HarnessStatus::Off;
     codex.configs[0].mapped_models.clear();
@@ -794,7 +915,10 @@ fn harness_model_chooser_shows_only_selected_models() {
     assert!(squashed_contains(&form, "选择映射模型"), "{form}");
     assert!(squashed_contains(&form, "未选择映射模型"), "{form}");
     assert!(form.contains("已选0/2"), "{form}");
-    assert!(!form.contains("second-model"), "unselected model shown: {form}");
+    assert!(
+        !form.contains("second-model"),
+        "unselected model shown: {form}"
+    );
     assert!(
         !form.contains("deepseek-v4.1-flash"),
         "unselected model shown: {form}"
@@ -1947,17 +2071,17 @@ fn row_style_signature(
     terminal: &Terminal<TestBackend>,
     y: usize,
     width: usize,
-) -> Vec<(String, ratatui_core::style::Color, ratatui_core::style::Color, ratatui_core::style::Modifier)> {
+) -> Vec<(
+    String,
+    ratatui_core::style::Color,
+    ratatui_core::style::Color,
+    ratatui_core::style::Modifier,
+)> {
     let buffer = terminal.backend().buffer();
     (0..width)
         .map(|x| {
             let cell = &buffer.content()[y * usize::from(buffer.area.width) + x];
-            (
-                cell.symbol().to_string(),
-                cell.fg,
-                cell.bg,
-                cell.modifier,
-            )
+            (cell.symbol().to_string(), cell.fg, cell.bg, cell.modifier)
         })
         .collect()
 }
@@ -1970,9 +2094,8 @@ fn selection_marks_only_active_pane_and_ancestors_with_distinct_styles() {
         dir.path(),
         config(),
         |options| {
-            options.capabilities = terminal_native_capabilities(
-                nsh_core::platform::ColorScheme::Dark,
-            );
+            options.capabilities =
+                terminal_native_capabilities(nsh_core::platform::ColorScheme::Dark);
         },
         Some(mix_tui::theme::tokens_without_surfaces()),
     );
@@ -2056,9 +2179,8 @@ fn mouse_click_selects_rows_with_the_same_style_as_keyboard_navigation() {
         dir.path(),
         config(),
         |options| {
-            options.capabilities = terminal_native_capabilities(
-                nsh_core::platform::ColorScheme::Dark,
-            );
+            options.capabilities =
+                terminal_native_capabilities(nsh_core::platform::ColorScheme::Dark);
         },
         Some(mix_tui::theme::tokens_without_surfaces()),
     );

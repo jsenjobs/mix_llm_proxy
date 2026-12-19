@@ -24,9 +24,10 @@ fn route_models(config: &Config, profile: &AgentConfig) -> Value {
         };
         let mut entry = Map::new();
         entry.insert("name".into(), Value::String(name.clone()));
-        if let Some(window) = model.context_window {
-            entry.insert("limit".into(), serde_json::json!({ "context": window }));
-        }
+        entry.insert(
+            "limit".into(),
+            serde_json::json!({ "context": model.context_window_or_default() }),
+        );
         models.insert(name.clone(), Value::Object(entry));
     }
     Value::Object(models)

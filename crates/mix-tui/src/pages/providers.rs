@@ -6,7 +6,9 @@ use std::rc::Rc;
 use nsh_core::prelude::*;
 
 use crate::app::{Page, Pane, Ui, state};
-use crate::components::{self, RowSelection, Tone, badge, empty, key_value, list_row};
+use crate::components::{
+    self, RowSelection, Tone, badge, empty, key_value, key_value_lines, list_row,
+};
 
 pub fn providers_page() -> impl IntoElement {
     let ui = state();
@@ -173,15 +175,22 @@ fn detail_panel(ui: Rc<Ui>) -> impl IntoElement {
         } else {
             "未探测".into()
         };
-        let usage = report
+        let usage_lines: Vec<String> = report
             .and_then(|report| report.usage.as_ref())
-            .map(mix_core::probe::UsageReport::summary)
+            .map(|usage| {
+                let lines = usage.summary_lines();
+                if lines.is_empty() {
+                    vec!["无用量接口".into()]
+                } else {
+                    lines
+                }
+            })
             .unwrap_or_else(|| {
-                if report.is_some() {
+                vec![if report.is_some() {
                     "无用量接口".into()
                 } else {
                     "按 r 探测用量与协议".into()
-                }
+                }]
             });
         let advertised = {
             let mut seen: Vec<&str> = Vec::new();
@@ -270,11 +279,10 @@ fn detail_panel(ui: Rc<Ui>) -> impl IntoElement {
                         .text_size(px(12.0))
                         .text_color(nsh_base::theme().muted_foreground),
                 ))
-                .child(key_value(
+                .child(key_value_lines(
                     "用量",
-                    text(usage)
-                        .text_size(px(12.0))
-                        .text_color(nsh_base::theme().muted_foreground),
+                    usage_lines,
+                    nsh_base::theme().muted_foreground,
                 ))
                 .child(key_value(
                     "路由",

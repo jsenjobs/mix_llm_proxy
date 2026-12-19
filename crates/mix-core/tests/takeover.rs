@@ -175,9 +175,13 @@ fn claude_apply_edits_only_the_env_block_and_revert_restores() {
     assert_eq!(applied["env"]["ANTHROPIC_AUTH_TOKEN"], "PROXY_MANAGED");
     // The configured sonnet role wins; the rest fall back to the single
     // mapped model, so every built-in role is routed.
-    assert_eq!(applied["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"], "m");
-    assert_eq!(applied["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "m");
-    assert_eq!(applied["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "m");
+    // `m` has a 1M context window, so the `[1m]` suffix tells Claude Code
+    // the real window; the gateway strips it before routing.
+    assert_eq!(applied["env"]["ANTHROPIC_MODEL"], "m[1m]");
+    assert_eq!(applied["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"], "m[1m]");
+    assert_eq!(applied["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "m[1m]");
+    assert_eq!(applied["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"], "m[1m]");
+    assert_eq!(applied["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "m[1m]");
     // Values we do not own survive untouched.
     assert_eq!(applied["env"]["TZ"], "UTC");
     assert!(applied["hooks"]["PreToolUse"].is_array());
@@ -200,6 +204,36 @@ fn claude_apply_edits_only_the_env_block_and_revert_restores() {
             .1,
         TakeoverStatus::Drifted
     );
+    takeover::revert(&paths, AgentKind::Claude).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+}
+
+#[test]
+fn claude_apply_replaces_stale_primary_and_legacy_role_models() {
+    let (_dir, paths, config) = setup();
+    let file = paths.claude_settings();
+    let original = r#"{
+  "env": {
+    "ANTHROPIC_MODEL": "deepseek-v4-pro[1m]",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME": "old-sonnet",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME": "old-opus",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME": "old-fable",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME": "old-haiku",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "deepseek-v4.1-flash[1m]"
+  }
+}"#;
+    fs::write(&file, original).unwrap();
+    takeover::apply(&paths, &config, AgentKind::Claude).unwrap();
+    let applied: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let env = &applied["env"];
+    // The primary model follows the `default` role, not a leftover value.
+    assert_eq!(env["ANTHROPIC_MODEL"], "m[1m]");
+    for role in ["SONNET", "OPUS", "FABLE", "HAIKU"] {
+        assert_eq!(env[format!("ANTHROPIC_DEFAULT_{role}_MODEL")], "m[1m]");
+        assert_eq!(env[format!("ANTHROPIC_DEFAULT_{role}_MODEL_NAME")], "m[1m]");
+    }
+    assert!(env.get("CLAUDE_CODE_SUBAGENT_MODEL").is_none());
     takeover::revert(&paths, AgentKind::Claude).unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), original);
 }
@@ -288,7 +322,10 @@ fn dsh_apply_writes_route_credentials_and_model_choice() {
         .get("models")
         .and_then(|models| models.get(0))
         .expect("model entry");
-    assert_eq!(model.get("id").and_then(serde_yaml::Value::as_str), Some("m"));
+    assert_eq!(
+        model.get("id").and_then(serde_yaml::Value::as_str),
+        Some("m")
+    );
     let efforts = model
         .get("reasoningEfforts")
         .and_then(serde_yaml::Value::as_mapping)
@@ -340,10 +377,17 @@ fn dsh_apply_stores_the_api_key_as_a_credential_ref() {
     let text = fs::read_to_string(paths.dsh_credentials()).unwrap();
     let doc: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
     let token = takeover::inbound_token(&config);
-    assert_eq!(doc.get("version").and_then(serde_yaml::Value::as_i64), Some(1));
-    let refs = doc.get("refs").and_then(serde_yaml::Value::as_mapping).unwrap();
     assert_eq!(
-        refs.get("MIX_LLM_PROXY_API_KEY").and_then(serde_yaml::Value::as_str),
+        doc.get("version").and_then(serde_yaml::Value::as_i64),
+        Some(1)
+    );
+    let refs = doc
+        .get("refs")
+        .and_then(serde_yaml::Value::as_mapping)
+        .unwrap();
+    assert_eq!(
+        refs.get("MIX_LLM_PROXY_API_KEY")
+            .and_then(serde_yaml::Value::as_str),
         Some(token.as_str()),
         "{text}"
     );
@@ -352,7 +396,10 @@ fn dsh_apply_stores_the_api_key_as_a_credential_ref() {
         Some("keep"),
         "{text}"
     );
-    let records = doc.get("records").and_then(serde_yaml::Value::as_mapping).unwrap();
+    let records = doc
+        .get("records")
+        .and_then(serde_yaml::Value::as_mapping)
+        .unwrap();
     assert!(records.get("MIX_LLM_PROXY_API_KEY").is_none(), "{text}");
     assert_eq!(
         records
@@ -715,4 +762,106 @@ fn latest_ccswitch_harness_adapters_write_their_native_configs() {
             .clone();
         assert_eq!(status, TakeoverStatus::Applied, "{}", kind.display_name());
     }
+}
+
+#[test]
+fn claude_omits_the_suffix_when_the_window_is_not_one_million() {
+    let (_dir, paths, mut config) = setup();
+    config.mapped_models.get_mut("m").unwrap().context_window = Some(200_000);
+    let file = paths.claude_settings();
+    fs::write(&file, "{}").unwrap();
+    takeover::apply(&paths, &config, AgentKind::Claude).unwrap();
+    let applied: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(applied["env"]["ANTHROPIC_MODEL"], "m");
+    assert_eq!(applied["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"], "m");
+}
+
+#[test]
+fn mapped_model_without_a_window_defaults_to_one_million() {
+    let model: MappedModel = toml::from_str(
+        r#"
+[[targets]]
+provider = "p"
+model = "remote"
+"#,
+    )
+    .unwrap();
+    assert_eq!(model.context_window, Some(1_000_000));
+    assert_eq!(model.context_window_or_default(), 1_000_000);
+    let explicit: MappedModel = toml::from_str(
+        r#"
+context_window = 200000
+[[targets]]
+provider = "p"
+model = "remote"
+"#,
+    )
+    .unwrap();
+    assert_eq!(explicit.context_window, Some(200_000));
+}
+
+#[test]
+fn every_harness_takeover_writes_the_context_window() {
+    let (_dir, paths, config) = setup();
+    let text = |path: &std::path::Path| fs::read_to_string(path).unwrap();
+
+    takeover::apply(&paths, &config, AgentKind::Codex).unwrap();
+    assert!(text(&paths.codex_config()).contains("model_providers.mix-llm-proxy"));
+
+    takeover::apply(&paths, &config, AgentKind::Openclaw).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&text(&paths.openclaw_config())).unwrap();
+    assert_eq!(
+        doc["models"]["providers"]["mix-llm-proxy"]["models"][0]["contextWindow"],
+        1_000_000
+    );
+
+    takeover::apply(&paths, &config, AgentKind::Opencode).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&text(&paths.opencode_config())).unwrap();
+    assert_eq!(
+        doc["provider"]["mix-llm-proxy"]["models"]["m"]["limit"]["context"],
+        1_000_000
+    );
+
+    takeover::apply(&paths, &config, AgentKind::Pi).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&text(&paths.pi_models())).unwrap();
+    assert_eq!(
+        doc["providers"]["mix-llm-proxy"]["models"][0]["contextWindow"],
+        1_000_000
+    );
+
+    takeover::apply(&paths, &config, AgentKind::Qoder).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&text(&paths.qoder_settings())).unwrap();
+    assert_eq!(
+        doc["providers"]["mix-llm-proxy"]["models"][0]["contextWindow"],
+        1_000_000
+    );
+
+    takeover::apply(&paths, &config, AgentKind::Kimi).unwrap();
+    let doc: toml::Value = toml::from_str(&text(&paths.kimi_config())).unwrap();
+    assert_eq!(
+        doc["models"]["mix-llm-proxy/m"]["max_context_size"],
+        toml::Value::Integer(1_000_000)
+    );
+
+    takeover::apply(&paths, &config, AgentKind::Grokbuild).unwrap();
+    let doc: toml::Value = toml::from_str(&text(&paths.grok_config())).unwrap();
+    assert_eq!(
+        doc["model"]["mix-llm-proxy/m"]["context_window"],
+        toml::Value::Integer(1_000_000)
+    );
+
+    takeover::apply(&paths, &config, AgentKind::Mcode).unwrap();
+    let doc: serde_yaml::Value = serde_yaml::from_str(&text(&paths.mcode_config())).unwrap();
+    assert_eq!(
+        doc["custom_provider"]["mix-llm-proxy"]["models"]["m"]["context_window"],
+        1_000_000
+    );
+
+    takeover::apply(&paths, &config, AgentKind::Hermes).unwrap();
+    let doc: serde_yaml::Value = serde_yaml::from_str(&text(&paths.hermes_config())).unwrap();
+    assert_eq!(
+        doc["custom_providers"][0]["models"]["m"]["context_window"],
+        1_000_000
+    );
 }

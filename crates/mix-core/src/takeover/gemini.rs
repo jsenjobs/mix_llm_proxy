@@ -5,13 +5,14 @@ use std::collections::BTreeMap;
 
 use super::{
     AgentKind, TakeoverError, TakeoverPaths, TakeoverStatus, backup, gateway_profile_base,
-    inbound_token, read_to_string, takeover_config, write_atomic,
+    inbound_token, mapped_context_window, read_to_string, takeover_config, write_atomic,
 };
 use crate::config::Config;
 
 const BASE_KEY: &str = "GOOGLE_GEMINI_BASE_URL";
 const API_KEY: &str = "GEMINI_API_KEY";
 const MODEL_KEY: &str = "GEMINI_MODEL";
+const WINDOW_KEY: &str = "GEMINI_CONTEXT_WINDOW";
 
 fn parse_env(content: &str) -> BTreeMap<String, String> {
     content
@@ -73,6 +74,7 @@ pub fn apply(paths: &TakeoverPaths, config: &Config) -> Result<(), TakeoverError
         .get("default")
         .or_else(|| profile.mapped_models.first())
         .ok_or_else(|| TakeoverError::Conflict("gemini has no mapped model".into()))?;
+    let window = mapped_context_window(config, model).to_string();
     let token = inbound_token(config);
     let managed = set_env(
         &original,
@@ -80,6 +82,7 @@ pub fn apply(paths: &TakeoverPaths, config: &Config) -> Result<(), TakeoverError
             (BASE_KEY, base.as_str()),
             (API_KEY, token.as_str()),
             (MODEL_KEY, model),
+            (WINDOW_KEY, window.as_str()),
         ],
     );
     if managed == original {

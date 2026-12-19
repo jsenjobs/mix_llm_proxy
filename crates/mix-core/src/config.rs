@@ -110,7 +110,17 @@ pub struct MappedModel {
     pub response_script: Option<String>,
 }
 
+/// The context window assumed when a mapped model does not set one.
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 1_000_000;
+
 impl MappedModel {
+    /// The configured context window, or the default 1M. CLI harnesses clamp
+    /// their own context budget to this, so a missing value must not degrade
+    /// to the target provider's built-in default.
+    pub fn context_window_or_default(&self) -> u64 {
+        self.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW)
+    }
+
     /// The protocols this external model can expose, derived from its targets.
     pub fn protocols(&self, config: &Config) -> BTreeSet<Protocol> {
         let mut protocols = BTreeSet::new();
@@ -174,8 +184,10 @@ impl<'de> Deserialize<'de> for MappedModel {
                 targets.push(target);
             }
         }
+        // A mapped model without an explicit window gets the default 1M, so
+        // every consumer (exposure, takeover configs) sees a concrete value.
         Ok(Self {
-            context_window: wire.context_window,
+            context_window: Some(wire.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW)),
             targets,
             request_script: wire.request_script,
             response_script: wire.response_script.or(wire.failover_script),

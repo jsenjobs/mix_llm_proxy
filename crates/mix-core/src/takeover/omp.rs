@@ -17,9 +17,10 @@ fn route_models(config: &Config, profile: &AgentConfig) -> Value {
         let mut entry = Mapping::new();
         entry.insert(Value::String("id".into()), Value::String(name.clone()));
         entry.insert(Value::String("name".into()), Value::String(name.clone()));
-        if let Some(window) = model.context_window {
-            entry.insert(Value::String("contextWindow".into()), Value::from(window));
-        }
+        entry.insert(
+            Value::String("contextWindow".into()),
+            Value::from(model.context_window_or_default()),
+        );
         models.push(Value::Mapping(entry));
     }
     Value::Sequence(models)

@@ -96,6 +96,9 @@ context_window = 128000
 protocols = ["messages", "responses", "chat"]
 
 [mapped_models."deepseek-v4.1-flash"]
+# 可选；留空时按 1M（1000000）处理。接管配置会把该窗口写入各 Harness，
+# Claude Code 对 1M 模型使用 `[1m]` 后缀
+context_window = 1000000
 # 可选：请求发出前拦截；返回 true 时跳过当前供应商模型
 request_script = '''
 provider == "opendesign" && request["max_tokens"] == 8000
@@ -171,9 +174,12 @@ http://127.0.0.1:15722/dsh/default/v1/messages
 
 ### Harness 接管验证状态
 
-**目前只对 `dsh` 做了真实环境下的接管验证**：已验证真实 dsh 配置可加载、`mix-llm-proxy` 可选、默认模型生效、凭证 ref 与 `reasoningEfforts` 正常，并通过真实 dsh 请求确认网关日志与流式响应。已检查 `tui/web/desktop/headless/acp` 的配置写入，以及 `tui`/`web` 的 `--dump-config` 加载。
+**已在真实环境中验证的 Harness：`dsh`、`claude`。**
 
-**其余 Harness 的接管尚未在真实客户端中验证**（包括 `claude`、`codex`、`opencode`、`gemini`、`grokbuild`、`openclaw`、`hermes`、`pi`、`mcode`、`kimi`、`agy`、`omp`、`copilot`、`workbuddy`、`codebuddy`、`zcode`、`qoder`）。它们已有适配器代码、单元测试和本地假上游 E2E 脚本，但仍可能存在真实客户端版本/字段差异，使用前请先备份并在对应 Harness 中实际确认。Claude Desktop 不支持自动接管，仅提供 HTTP（不在本验证范围内）。
+- `dsh`：真实 dsh 配置可加载、`mix-llm-proxy` 可选、默认模型生效、凭证 ref 与 `reasoningEfforts` 正常，并通过真实 dsh 请求确认网关日志与流式响应。已检查 `tui/web/desktop/headless/acp` 的配置写入，以及 `tui`/`web` 的 `--dump-config` 加载。
+- `claude`：真实 Claude Code 接管已验证。接管只改 `~/.claude/settings.json` 的 `env` 块，`ANTHROPIC_BASE_URL` / token / 默认模型与各角色模型均生效；1M 窗口的映射模型会以 `[1m]` 后缀写入；旧的 `ANTHROPIC_MODEL`、`ANTHROPIC_DEFAULT_*_MODEL_NAME` 与 `CLAUDE_CODE_SUBAGENT_MODEL` 会被覆盖或移除，避免残留值继续指向网关未暴露的模型。
+
+**其余 Harness 的接管尚未在真实客户端中验证**（包括 `codex`、`opencode`、`gemini`、`grokbuild`、`openclaw`、`hermes`、`pi`、`mcode`、`kimi`、`agy`、`omp`、`copilot`、`workbuddy`、`codebuddy`、`zcode`、`qoder`）。它们已有适配器代码、单元测试和本地假上游 E2E 脚本，但仍可能存在真实客户端版本/字段差异，使用前请先备份并在对应 Harness 中实际确认。Claude Desktop 不支持自动接管，仅提供 HTTP（不在本验证范围内）。
 
 Harness 元数据统一登记在 `crates/mix-core/src/takeover/mod.rs` 的 `HARNESS_SPECS`：
 
@@ -215,7 +221,17 @@ TUI 的 Harness 页开启 dsh 接管会写三处：`~/.dsh/profiles/` 下所有�
 
 ### claude
 
-TUI 的 Harness 页开启 claude 接管只改 `~/.claude/settings.json` 的 `env` 块：`ANTHROPIC_BASE_URL=http://127.0.0.1:15722/claude/<配置名>`、`ANTHROPIC_AUTH_TOKEN` 和 `ANTHROPIC_DEFAULT_{SONNET,OPUS,FABLE,HAIKU}_MODEL`。其它键原样保留，写入前备份，还原时恢复原文件。
+TUI 的 Harness 页开启 claude 接管只改 `~/.claude/settings.json` 的 `env` 块，其它键原样保留，写入前备份，还原时恢复原文件。
+
+写入的变量：
+
+- `ANTHROPIC_BASE_URL=http://127.0.0.1:15722/claude/<配置名>` 与 `ANTHROPIC_AUTH_TOKEN`。
+- `ANTHROPIC_MODEL`：跟随 `default` 角色（未配置角色时取第一个映射模型）。
+- `ANTHROPIC_DEFAULT_{SONNET,OPUS,FABLE,HAIKU}_MODEL` 及其旧别名 `…_MODEL_NAME`：按角色映射填写；未映射的角色回退到 `default`，只有一个映射模型时所有角色都用它。
+- 上下文窗口为 1M 的映射模型写成 `<模型>[1m]`，Claude Code 据此使用 1M 预算；网关转发前会去掉该后缀。其它窗口保持裸模型名。
+- 接管会移除旧的 `CLAUDE_CODE_SUBAGENT_MODEL` 等残留覆盖值，避免子代理继续请求网关未暴露的模型。
+
+接管状态判定按解析后的 env 值比较；在 TUI 里保存配置（包括修改映射模型的 `context_window`）会自动重新应用当前处于接管状态的 Harness，无需再次手动切换。
 
 注意：**正在运行的 Claude Code 不会重读配置**，新配置对下次启动的 Claude 生效。本工具自身绝不读写运行中 Claude 的会话。
 
@@ -239,7 +255,7 @@ TUI 的 Harness 页开启 opencode 接管会在 `~/.config/opencode/opencode.jso
 
 - **Command Code**：通过 `GET /alpha/whoami?limits=1`、`/alpha/billing/credits`、`/alpha/billing/subscriptions` 和 `/alpha/usage/summary` 读取 5 小时、周、月三档额度，并显示已用百分比、美元额度与重置倒计时。Command Code 对 User-Agent 敏感，请求会带 `mix-llm-proxy/<version>`。
 - **OpenCode Go**：通过 `GET https://opencode.ai/zen/go/v1/usage` 读取 `rolling`、`weekly`、`monthly` 三档百分比和重置时间。
-- **r4**：cc-switch 没有对应 usage script；实测 `/usage`、`/v1/usage`、billing 和常见 NewAPI 用量路径均为 404，目前显示“无用量接口”。
+- **r4**：通过 `GET {base}/cli/usage`（如 `https://api.r4.codes/v1/cli/usage`，Bearer 鉴权）读取今日消费 `today.charged_usd_total`、请求数、token 数，并按 `series` 汇总近 N 天消费，同时显示 `refresh_after_ms` 对应的刷新倒计时。该接口只在供应商主机为 `api.r4.codes` 时请求，避免把密钥发往其它主机。
 - **opendesign**：cc-switch 的 NewAPI usage script 已禁用，且 `/api/user/self` 当前返回 404；没有可用且稳定的额度接口。
 
 ## 故障转移语义

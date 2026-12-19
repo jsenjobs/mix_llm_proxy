@@ -18,9 +18,10 @@ fn route_models(config: &Config, profile: &AgentConfig) -> Value {
         let mut entry = Map::new();
         entry.insert("id".into(), Value::String(name.clone()));
         entry.insert("name".into(), Value::String(name.clone()));
-        if let Some(window) = model.context_window {
-            entry.insert("contextWindow".into(), Value::from(window));
-        }
+        entry.insert(
+            "contextWindow".into(),
+            Value::from(model.context_window_or_default()),
+        );
         models.push(Value::Object(entry));
     }
     Value::Array(models)

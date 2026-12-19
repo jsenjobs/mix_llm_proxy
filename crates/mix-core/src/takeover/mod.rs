@@ -701,6 +701,15 @@ pub(crate) fn takeover_config(
         .ok_or_else(|| TakeoverError::Conflict(format!("{} has no takeover config", kind.key())))
 }
 
+/// The context window of a mapped model, for harness configs that declare it.
+pub(crate) fn mapped_context_window(config: &Config, name: &str) -> u64 {
+    config
+        .mapped_models
+        .get(name)
+        .map(crate::config::MappedModel::context_window_or_default)
+        .unwrap_or(crate::config::DEFAULT_CONTEXT_WINDOW)
+}
+
 pub fn port_of(listen: &str) -> u16 {
     listen
         .rsplit_once(':')

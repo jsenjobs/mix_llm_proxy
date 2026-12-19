@@ -206,9 +206,7 @@ pub fn list_row(selection: RowSelection, body: impl IntoElement) -> View {
                 .text_size(px(11.0))
                 .text_color(move || match selection {
                     RowSelection::Active => nsh_base::theme().primary,
-                    RowSelection::Parent | RowSelection::None => {
-                        nsh_base::theme().muted_foreground
-                    }
+                    RowSelection::Parent | RowSelection::None => nsh_base::theme().muted_foreground,
                 }),
         )
         .child(body)
@@ -245,6 +243,28 @@ pub fn key_value(label: &'static str, value: impl IntoElement) -> View {
                 .min_w(px(0.0))
                 .child(value),
         )
+}
+
+/// A label/value block for a detail panel: the value is one line per entry,
+/// and the label sits with the first line instead of the block's center.
+pub fn key_value_lines(label: &'static str, lines: Vec<String>, color: AdaptiveColor) -> View {
+    let mut value = view().flex_col().gap_1().flex_grow(1.0).min_w(px(0.0));
+    for line in lines {
+        value = value.child(text(line).text_size(px(12.0)).text_color(color));
+    }
+    view()
+        .flex_row()
+        .items_start()
+        .gap_2()
+        .flex_shrink_0()
+        .child(
+            text(label.to_string())
+                .w(px(76.0))
+                .flex_shrink_0()
+                .text_size(px(11.0))
+                .text_color(nsh_base::theme().muted_foreground),
+        )
+        .child(value)
 }
 
 /// A muted one-line hint.

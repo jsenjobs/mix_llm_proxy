@@ -9,15 +9,27 @@ use serde_json::{Map, Value};
 
 use super::{
     AgentKind, TakeoverError, TakeoverPaths, TakeoverStatus, backup, gateway_profile_base,
-    inbound_token, read_to_string, takeover_config, write_atomic,
+    inbound_token, mapped_context_window, read_to_string, takeover_config, write_atomic,
 };
 use crate::config::{AgentConfig, Config};
 
 /// The role env var names Claude Code reads (`sonnet` → `…_SONNET_MODEL`).
 const ROLES: [&str; 4] = ["sonnet", "opus", "fable", "haiku"];
 
-/// The role a mapped model fills when `roles` names none: there is exactly
-/// one choice, or a `default` role was configured.
+/// Every managed env name, keyed by the role it is filled from. Claude Code
+/// reads `ANTHROPIC_MODEL` as the primary model and `…_MODEL_NAME` as legacy
+/// aliases of the per-role variables; all of them point at the gateway's
+/// mapped models, so a leftover value from an earlier setup would request a
+/// model the gateway does not expose.
+fn role_env_names(role: &str) -> [String; 2] {
+    [
+        format!("ANTHROPIC_DEFAULT_{}_MODEL", role.to_uppercase()),
+        format!("ANTHROPIC_DEFAULT_{}_MODEL_NAME", role.to_uppercase()),
+    ]
+}
+
+/// The role a mapped model fills: the role's own entry, else `default`, else
+/// the single mapped model when the profile offers exactly one.
 fn role_model(profile: &AgentConfig, role: &str) -> Option<String> {
     profile
         .roles
@@ -25,10 +37,30 @@ fn role_model(profile: &AgentConfig, role: &str) -> Option<String> {
         .cloned()
         .or_else(|| profile.roles.get("default").cloned())
         .or_else(|| {
-            // One model, or a single choice, stands for every role.
             let models = &profile.mapped_models;
             (models.len() == 1).then(|| models[0].clone())
         })
+}
+
+/// What `ANTHROPIC_MODEL` should be: `roles.default`, else the profile's first
+/// mapped model. Every profile exposes at least one model (validation).
+fn default_model(profile: &AgentConfig) -> Option<String> {
+    profile
+        .roles
+        .get("default")
+        .cloned()
+        .or_else(|| profile.mapped_models.first().cloned())
+}
+
+/// The model id Claude Code should receive: the mapped model id plus `[1m]`
+/// when its window is 1M — Claude Code's spelling for the 1M-context variant,
+/// from which it derives the context budget. Smaller windows stay bare. The
+/// gateway strips the suffix before routing (`route::normalize_model_id`).
+fn claude_model_id(config: &Config, model: &str) -> String {
+    match mapped_context_window(config, model) {
+        1_000_000 => format!("{model}[1m]"),
+        _ => model.to_string(),
+    }
 }
 
 fn managed_document(original: &str, config: &Config) -> Result<String, TakeoverError> {
@@ -53,17 +85,25 @@ fn managed_document(original: &str, config: &Config) -> Result<String, TakeoverE
     env.insert("ANTHROPIC_AUTH_TOKEN".into(), Value::String(token));
     // The message protocol is the only one Claude Code speaks; the gateway
     // routes it to whichever mapped targets carry a `messages` chain.
+    if let Some(model) = default_model(profile) {
+        env.insert(
+            "ANTHROPIC_MODEL".into(),
+            Value::String(claude_model_id(config, &model)),
+        );
+    }
     for role in ROLES {
         let Some(model) = role_model(profile, role) else {
             continue;
         };
-        // The upstream model id, as Claude Code appends a context suffix
-        // like `[1m]` to whatever is set: write the bare id.
-        env.insert(
-            format!("ANTHROPIC_DEFAULT_{}_MODEL", role.to_uppercase()),
-            Value::String(model),
-        );
+        let id = claude_model_id(config, &model);
+        for name in role_env_names(role) {
+            env.insert(name, Value::String(id.clone()));
+        }
     }
+    // A per-role override left behind by a previous setup (for example a
+    // subagent pinned to a model the gateway does not expose) would still
+    // win inside Claude Code; the role variables above are the complete set.
+    env.remove("CLAUDE_CODE_SUBAGENT_MODEL");
     serde_json::to_string_pretty(&document).map_err(|e| TakeoverError::Json(e.to_string()))
 }
 

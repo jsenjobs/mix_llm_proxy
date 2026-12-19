@@ -5,7 +5,8 @@ use serde_json::{Map, Value};
 
 use super::{
     AgentKind, ROUTE_NAME, TakeoverError, TakeoverPaths, TakeoverStatus, backup,
-    gateway_profile_base, inbound_token, read_to_string, takeover_config, write_atomic,
+    gateway_profile_base, inbound_token, mapped_context_window, read_to_string, takeover_config,
+    write_atomic,
 };
 use crate::config::{AgentConfig, Config};
 
@@ -26,6 +27,7 @@ fn route_models(config: &Config, profile: &AgentConfig) -> Vec<Value> {
                 "url": format!("{base}/v1/chat/completions"),
                 "apiKey": token,
                 "api": "openai-completions",
+                "contextWindow": mapped_context_window(config, name),
                 OWNER_FIELD: ROUTE_NAME,
             })
         })

@@ -25,9 +25,10 @@ fn route_models(config: &Config, profile: &AgentConfig) -> Vec<Value> {
             let mut entry = Mapping::new();
             entry.insert(Value::from("id"), Value::from(name.clone()));
             entry.insert(Value::from("name"), Value::from(name.clone()));
-            if let Some(window) = model.context_window {
-                entry.insert(Value::from("contextWindow"), Value::from(window));
-            }
+            entry.insert(
+                Value::from("contextWindow"),
+                Value::from(model.context_window_or_default()),
+            );
             // Without reasoning metadata dsh treats a hand-declared model as
             // non-reasoning and offers no effort selector.
             let mut efforts = Mapping::new();
@@ -53,7 +54,11 @@ fn managed_patch(
         serde_yaml::from_str(original).map_err(|e| TakeoverError::Yaml(e.to_string()))?
     };
     let base = gateway_profile_base(config, AgentKind::Dsh, &profile.name);
-    let model = profile.roles.get("default").cloned();
+    let model = profile
+        .roles
+        .get("default")
+        .cloned()
+        .or_else(|| profile.mapped_models.first().cloned());
     let models = route_models(config, profile);
 
     let pi_ai = patch_entry(&mut entries, "llm-pi-ai");

@@ -759,6 +759,20 @@ pub fn save(ui: &Rc<Ui>) {
     match ui.gateway.save(&config) {
         Ok(()) => {
             ui.draft.update(|draft| draft.dirty = false);
+            // A context-window or model change alters what takeover writes
+            // (Claude's `[1m]` suffix and every harness's window field);
+            // re-apply every profile that is currently taken over.
+            let paths = mix_core::takeover::TakeoverPaths::system();
+            for kind in mix_core::takeover::AgentKind::all() {
+                let taken_over = config
+                    .agents
+                    .get(kind.key())
+                    .is_some_and(|configs| configs.takeover().is_some());
+                if taken_over && kind.supports_takeover() {
+                    let _ = mix_core::takeover::apply(&paths, &config, kind);
+                }
+            }
+            refresh_takeover(ui);
             ui.status.set("已保存并热切换".into());
         }
         Err(error) => ui.status.set(format!("保存失败: {error}")),
