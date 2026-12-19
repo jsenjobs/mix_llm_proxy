@@ -11,7 +11,7 @@
 - **流式**：首个内容事件前可转移；一旦提交只透传，错误以 SSE 事件收尾。
 - **Harness 层**：每个 Harness 可有多套命名配置。配置状态分为「关闭 / 仅提供 HTTP / 接管」；同一 Harness 最多一套接管配置。所有配置共用同一个监听端口，通过 `/{harness}/{配置名}/v1/...` 路径区分。
 - **日志**：SQLite（requests + attempts），TUI 实时查看、过滤和每次尝试；记录本地时间、Harness/配置、客户端、会话、流式/非流式、供应商与实际模型、状态、首字延迟、总耗时、输入/输出/缓存/推理 tokens，并按生成阶段计算 `tok/s`。
-- **TUI**：nsh（Native Shell）渲染在终端上；快捷键内置 `traditional`（方向键 + 字母）与 `vim`（`hjkl`）两套，可逐项覆盖。底部提示会同时显示相反方向（如 `j/k`、`↑/↓`），保存键跟随当前预设（两套预设均为 `s`，文本框内按 Enter 也可保存）。映射模型页中 Enter（或预设的进入键）进入下级故障转移链，外部模型自身用 `e` 编辑。
+- **TUI**：nsh（Native Shell）渲染在终端上；快捷键内置 `traditional`（方向键 + 字母）与 `vim`（`hjkl`）两套，可逐项覆盖。底部提示会同时显示相反方向（如 `j/k`、`↑/↓`），保存键跟随当前预设（两套预设均为 `s`，文本框内按 Enter 也可保存）。映射模型页中 Enter（或预设的进入键）进入下级故障转移链，外部模型自身用 `e` 编辑。推荐用 **Rex** 管理该常驻 TUI（见下文）。
 
 ## 构建
 
@@ -54,6 +54,10 @@ mix-llm-proxy serve           # 只跑网关，无界面
 mix-llm-proxy db-path         # 打印数据库路径
 mix-llm-proxy probe opendesign  # 探测某个供应商支持哪些协议、模型与用量
 ```
+
+### 建议用 Rex 管理 TUI
+
+`mix-llm-proxy` 的 TUI 同时承载网关进程，直接关掉终端窗口会连带停止网关。建议用 **Rex**（macOS 终端会话/分屏管理器）把 TUI 作为常驻应用管理：在独立的 session/tab/pane 中运行 `mix-llm-proxy`，用 Rex 保持会话、切换视图和查看输出，避免误关窗口。只需要后台网关时，可以在 Rex 里运行 `mix-llm-proxy serve`。
 
 **没有配置文件。** 设置、请求日志、探测缓存全部存在**一个 SQLite 数据库**里：
 
@@ -165,6 +169,12 @@ http://127.0.0.1:15722/dsh/default/v1/messages
 
 当前内置 Harness 与 cc-switch 最新应用列表对齐：`claude`、`claude-desktop`、`codex`、`gemini`、`grokbuild`、`opencode`、`openclaw`、`hermes`、`pi`、`mcode`、`kimi`、`dsh`、`agy`、`omp`、`copilot`、`workbuddy`、`codebuddy`、`zcode`、`qoder`。Claude Desktop 的平台配置结构特殊，只提供 HTTP 路由、模型暴露与固定角色映射，不提供自动接管；其余 Harness 都有原生配置适配器。
 
+### Harness 接管验证状态
+
+**目前只对 `dsh` 做了真实环境下的接管验证**：已验证真实 dsh 配置可加载、`mix-llm-proxy` 可选、默认模型生效、凭证 ref 与 `reasoningEfforts` 正常，并通过真实 dsh 请求确认网关日志与流式响应。已检查 `tui/web/desktop/headless/acp` 的配置写入，以及 `tui`/`web` 的 `--dump-config` 加载。
+
+**其余 Harness 的接管尚未在真实客户端中验证**（包括 `claude`、`codex`、`opencode`、`gemini`、`grokbuild`、`openclaw`、`hermes`、`pi`、`mcode`、`kimi`、`agy`、`omp`、`copilot`、`workbuddy`、`codebuddy`、`zcode`、`qoder`）。它们已有适配器代码、单元测试和本地假上游 E2E 脚本，但仍可能存在真实客户端版本/字段差异，使用前请先备份并在对应 Harness 中实际确认。Claude Desktop 不支持自动接管，仅提供 HTTP（不在本验证范围内）。
+
 Harness 元数据统一登记在 `crates/mix-core/src/takeover/mod.rs` 的 `HARNESS_SPECS`：
 
 ```rust
@@ -201,7 +211,7 @@ experimental_bearer_token = "PROXY_MANAGED"
 
 ### dsh
 
-TUI 的 Harness 页开启 dsh 接管会写三处：profile 的 `cordis.patch.yml`（route 指向 `/dsh/<配置名>/v1`）、`~/.dsh/.credentials.yaml`（`MIX_LLM_PROXY_API_KEY`）、`~/.dsh-tui/model.json`（provider/model）。三者缺一，dsh 会继续走旧路由，所以一起写。
+TUI 的 Harness 页开启 dsh 接管会写三处：`~/.dsh/profiles/` 下所有已安装 profile 的 `cordis.patch.yml`（默认 `tui/web/desktop/headless/acp` 以及自定义 profile；`profiles` 非空时只写指定列表；provider `mix-llm-proxy` 的 `baseURL` 指向 `http://127.0.0.1:15722/dsh/<配置名>`，Anthropic 客户端会自行追加 `/v1/messages`，并声明 `reasoningEfforts`）、`~/.dsh/.credentials.yaml`（`refs.MIX_LLM_PROXY_API_KEY`）、`~/.dsh-tui/model.json`（provider/model）。三者缺一，dsh 会继续走旧路由，所以一起写。
 
 ### claude
 
@@ -260,7 +270,7 @@ bash scripts/e2e-opencode.sh        # 命名空间 models + opencode models + �
 bash scripts/e2e-dsh.sh             # dsh 端到端（临时 DSH_HOME）
 ```
 
-E2E 全部使用临时目录与本地假上游；不会接触真实的 `~/.codex`、`~/.dsh`、`~/.config/opencode`、`~/.claude` 或 cc-switch。Claude 的接管测试只在临时 HOME 里跑，不碰真实配置。
+E2E 全部使用临时目录与本地假上游；不会接触真实的 `~/.codex`、`~/.dsh`、`~/.config/opencode`、`~/.claude` 或 cc-switch。Claude 的接管测试只在临时 HOME 里跑，不碰真实配置。这些脚本用于验证适配器逻辑，不等同于真实 Harness 验证；目前只有 `dsh` 做过真实环境接管验证，详见上文「Harness 接管验证状态」。
 
 ## 设计文档
 
