@@ -125,3 +125,31 @@ async fn providers_without_usage_endpoint_have_no_usage() {
     let report = probe_provider(&provider(&format!("http://{addr}")), &client).await;
     assert!(report.usage.is_none());
 }
+
+async fn flaky_upstream(messages_status: axum::http::StatusCode) -> std::net::SocketAddr {
+    serve(
+        axum::Router::new()
+            .route(
+                "/messages",
+                post(move || async move { (messages_status, "{}") }),
+            )
+            .route(
+                "/responses",
+                post(|| async { axum::http::StatusCode::BAD_REQUEST }),
+            )
+            .route("/models", get(|| async { axum::Json(serde_json::json!({"data": []})) })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn rate_limited_probe_is_not_mistaken_for_unsupported() {
+    let addr = flaky_upstream(axum::http::StatusCode::TOO_MANY_REQUESTS).await;
+    let client = reqwest::Client::new();
+    let report = probe_provider(&provider(&format!("http://{addr}")), &client).await;
+    assert!(
+        report.protocols.contains(&Protocol::Messages),
+        "429 must not hide a supported protocol: {:?}",
+        report.protocols
+    );
+}

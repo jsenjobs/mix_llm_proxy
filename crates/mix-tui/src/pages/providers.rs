@@ -9,6 +9,7 @@ use crate::app::{Page, Pane, Ui, state};
 use crate::components::{
     self, RowSelection, Tone, badge, empty, key_value, key_value_lines, list_row,
 };
+use crate::pages::health as circuit_health;
 
 pub fn providers_page() -> impl IntoElement {
     let ui = state();
@@ -59,7 +60,7 @@ pub fn providers_page() -> impl IntoElement {
 fn list_view(ui: Rc<Ui>) -> impl IntoElement {
     let draft = ui.draft;
     let selected = ui.selected;
-    let health = ui.health;
+    let health = ui.circuit_health;
     let pane = ui.pane;
     let rows = ui.list_rows;
     let config = draft.with(|draft| draft.config.clone());
@@ -74,11 +75,7 @@ fn list_view(ui: Rc<Ui>) -> impl IntoElement {
     let mut list = view().flex_col();
     for position in start..end {
         let (name, provider) = &providers[position];
-        let health_text = health_map
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| "正常".into());
-        let tone = tone_of(&health_text);
+        let rollup = circuit_health::provider_health(&health_map, name);
         let key_ok = !provider.api_key.is_empty();
         let is_selected = position == index;
         let row_selection = if is_selected {
@@ -110,7 +107,7 @@ fn list_view(ui: Rc<Ui>) -> impl IntoElement {
                             badge("无 key".into(), Tone::Warn).into_element()
                         }
                     }))
-                    .child(badge(health_text, tone)),
+                    .child(circuit_health::target_dot(rollup)),
             )
             .on_mouse_up(move |event: &MouseEvent| {
                 if event.button == Some(MouseButton::Left) {
@@ -130,7 +127,7 @@ fn detail_panel(ui: Rc<Ui>) -> impl IntoElement {
     dynamic(move || {
         let draft = ui.draft;
         let cache = ui.probe_cache.get();
-        let health_map = ui.health.get();
+        let health_map = ui.circuit_health.get();
         let focused = ui.pane.get() == Pane::Detail;
         let index = ui.selected_index(Page::Providers);
         let config = draft.with(|draft| draft.config.clone());
@@ -148,11 +145,8 @@ fn detail_panel(ui: Rc<Ui>) -> impl IntoElement {
             )
             .into_element();
         };
-        let health_text = health_map
-            .get(&name)
-            .cloned()
-            .unwrap_or_else(|| "正常".into());
-        let tone = tone_of(&health_text);
+        let rollup = circuit_health::provider_health(&health_map, &name);
+        let health_text = circuit_health::provider_label(rollup);
         let report = cache.get(&name);
         let protocols = if !provider.protocols.is_empty() {
             provider
@@ -189,7 +183,7 @@ fn detail_panel(ui: Rc<Ui>) -> impl IntoElement {
                 vec![if report.is_some() {
                     "无用量接口".into()
                 } else {
-                    "按 r 探测用量与协议".into()
+                    "按 r 刷新供应商".into()
                 }]
             });
         let advertised = {
@@ -229,7 +223,12 @@ fn detail_panel(ui: Rc<Ui>) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .child(badge(health_text, tone))
+                .child(circuit_health::target_dot(rollup))
+                .child(
+                    text(health_text)
+                        .text_size(px(10.0))
+                        .text_color(nsh_base::theme().muted_foreground),
+                )
                 .child(
                     view()
                         .flex_shrink_0()
@@ -243,7 +242,7 @@ fn detail_panel(ui: Rc<Ui>) -> impl IntoElement {
                         })
                         .focusable(false)
                         .child(
-                            text("r 刷新模型")
+                            text("r 刷新供应商")
                                 .text_size(px(10.0))
                                 .text_color(nsh_base::theme().primary),
                         ),
@@ -297,7 +296,7 @@ fn detail_panel(ui: Rc<Ui>) -> impl IntoElement {
                         &[
                             ("focus.back", "返回"),
                             ("focus.enter", "编辑"),
-                            ("refresh", "刷新全部支持模型"),
+                            ("refresh", "刷新协议 / 模型 / 用量"),
                         ],
                     ))
                     .text_size(px(11.0))
@@ -308,15 +307,6 @@ fn detail_panel(ui: Rc<Ui>) -> impl IntoElement {
     })
 }
 
-fn tone_of(health: &str) -> Tone {
-    if health.contains("冷却") {
-        Tone::Warn
-    } else if health.contains("半开") {
-        Tone::Muted
-    } else {
-        Tone::Good
-    }
-}
 
 /// Show only the head and tail of a secret.
 fn mask_key(key: &str) -> String {

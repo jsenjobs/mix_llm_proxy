@@ -94,6 +94,14 @@ pub struct RequestRow {
 }
 
 impl RequestRow {
+    /// Whether a 503 is only because every target's circuit was open: no
+    /// request reached an upstream (all logged attempts are `circuit_open`).
+    pub fn circuit_skipped(&self, attempts: &[AttemptRecord]) -> bool {
+        self.status_code == 503
+            && !attempts.is_empty()
+            && attempts.iter().all(|attempt| attempt.outcome == "circuit_open")
+    }
+
     /// Tokens generated after the first content token. For non-streaming
     /// responses there is no TTFT, so the whole response duration is used.
     pub fn generation_ms(&self) -> Option<i64> {

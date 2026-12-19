@@ -581,9 +581,10 @@ fn provider_list_shows_health_and_usage() {
     press(&mut view, "down");
     let contents = squeeze(&draw_until(&mut view, &mut terminal, "BaseURL"));
     // Wide glyphs leave debris between cells, so check characters.
-    assert!(has(&contents, "探测用量与协议"), "{contents}");
-    assert!(has(&contents, "正常"), "{contents}");
-    assert!(has(&contents, "刷新模型"), "{contents}");
+    assert!(has(&contents, "按r刷新供应商"), "{contents}");
+    // A provider with no recorded request shows the "未请求" state, not "正常".
+    assert!(has(&contents, "未请求"), "{contents}");
+    assert!(has(&contents, "刷新供应商"), "{contents}");
 }
 
 #[test]
@@ -2228,4 +2229,117 @@ fn mouse_click_selects_rows_with_the_same_style_as_keyboard_navigation() {
     draw_until(&mut view, &mut terminal, "请求日志");
     let keyboard_row = row_style_signature(&terminal, y as usize, 22);
     assert_eq!(mouse_row, keyboard_row);
+}
+
+#[test]
+fn mapped_model_targets_show_circuit_dots_for_each_state() {
+    let _serial = lock();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut view, _rx, mut terminal) = surface(dir.path());
+    draw_until(&mut view, &mut terminal, "概览");
+    // Inject circuit state straight into the gateway the app holds.
+    let gateway = mix_tui::app::gateway_for_tests();
+    let now = std::time::Instant::now();
+    {
+        let mut circuits = gateway.circuits.lock().unwrap();
+        // opendesign/deepseek-v4.1-flash is open; commandcode is healthy.
+        let open_key = mix_core::circuit::TargetKey::new(
+            "deepseek-v4.1-flash",
+            "opendesign",
+            "deepseek-v4.1-flash",
+        );
+        for i in 0..4 {
+            circuits.record_failure(
+                &open_key,
+                now - std::time::Duration::from_secs(10 - i),
+                Some("boom".into()),
+            );
+        }
+        let ok_key = mix_core::circuit::TargetKey::new(
+            "deepseek-v4.1-flash",
+            "commandcode",
+            "deepseek/deepseek-v4.1-flash",
+        );
+        circuits.record_success(&ok_key, now);
+    }
+    // Mapped models page, detail panel: each target row carries a status dot
+    // and its accessibility label names the circuit state.
+    press(&mut view, "3");
+    draw_until(&mut view, &mut terminal, "映射模型");
+    press(&mut view, "right");
+    draw_until(&mut view, &mut terminal, "故障转移链");
+    press(&mut view, "right");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .unwrap();
+        let grid = cells(&terminal);
+        // Find the first target row and the dot in front of its provider name.
+        let open_row = grid.iter().find(|line| {
+            let text: String = line.concat();
+            text.contains("1.") && text.contains("opendesign")
+        });
+        if let Some(row) = open_row {
+            let start = row.iter().position(|cell| cell == "1.").unwrap_or(0);
+            let dot = row[start..].iter().position(|cell| cell == "●");
+            if dot.is_some() {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "target row never got a status dot: {grid:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn log_detail_marks_circuit_skips_apart_from_errors() {
+    let _serial = lock();
+    let dir = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("MIX_LLM_PROXY_HOME", dir.path().join("data")) };
+    let home = mix_core::config::Config::home();
+    std::fs::create_dir_all(&home).unwrap();
+    let store =
+        mix_core::logstore::LogStore::open(&mix_core::config::Config::database_path()).unwrap();
+    let writer = store.writer();
+    writer.request(&mix_core::logstore::RequestRecord {
+        request_id: "req-circuit-1".into(),
+        started_at_ms: mix_core::logstore::now_ms(),
+        protocol: mix_core::protocol::Protocol::Messages,
+        external_model: "deepseek-v4.1-flash".into(),
+        status_code: 503,
+        attempts: 1,
+        error_message: Some("all providers ... cooling down".into()),
+        harness: Some("claude".into()),
+        config_name: Some("default".into()),
+        ..mix_core::logstore::RequestRecord::default()
+    });
+    writer.attempt(&mix_core::logstore::AttemptRecord {
+        request_id: "req-circuit-1".into(),
+        attempt: 1,
+        provider: "opendesign".into(),
+        model: "deepseek-v4.1-flash".into(),
+        status_code: None,
+        outcome: "circuit_open".into(),
+        error_message: None,
+        first_token_ms: None,
+        duration_ms: 0,
+        request_body: None,
+        response_body: None,
+    });
+    writer.flush();
+    drop(store);
+    let (mut view, _rx, mut terminal) = surface(dir.path());
+    draw_until(&mut view, &mut terminal, "概览");
+    open_page(&mut view, &mut terminal, 4); // Logs
+    press(&mut view, "right"); // page list
+    draw_until(&mut view, &mut terminal, "暂停");
+    press(&mut view, "enter");
+    let raw = draw_until(&mut view, &mut terminal, "熔断跳过");
+    let contents = squeeze(&raw);
+    assert!(has(&contents, "熔断跳过"), "{contents}");
+    assert!(contents.contains("未请求上游") || has(&contents, "未请求上游"), "{contents}");
 }

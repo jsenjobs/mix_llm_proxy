@@ -1,20 +1,72 @@
-//! Per-provider circuit breaker.
+//! Per-target circuit breaker: one circuit per (mapped model, provider model)
+//! pair. The same provider model can be healthy for one external model and
+//! cooling down for another.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use crate::config::FailoverConfig;
 
-/// What the TUI shows for one provider.
-#[derive(Clone, Debug, PartialEq)]
+/// Identifies one fault-tolerance chain entry: the exposed model plus the
+/// provider-side model it routes to.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TargetKey {
+    pub mapped_model: String,
+    pub provider: String,
+    pub model: String,
+}
+
+impl TargetKey {
+    pub fn new(
+        mapped_model: impl Into<String>,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            mapped_model: mapped_model.into(),
+            provider: provider.into(),
+            model: model.into(),
+        }
+    }
+}
+
+impl fmt::Display for TargetKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}/{}", self.mapped_model, self.provider, self.model)
+    }
+}
+
+/// What the UI shows for one target.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CircuitView {
+    /// Never requested (since the gateway started), so there is no state yet.
+    Unknown,
     Closed,
     Open { until: Instant },
+    /// Cooldown ended; the next request is let through as a probe.
     HalfOpen,
+}
+
+impl CircuitView {
+    pub fn is_open(&self) -> bool {
+        matches!(self, CircuitView::Open { .. })
+    }
+}
+
+/// What one target's circuit looks like to the TUI, with flattened labels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TargetHealth {
+    pub state: CircuitView,
+    /// Remaining cooldown (only for `Open`).
+    pub cooldown_left: Option<Duration>,
 }
 
 #[derive(Debug, Default)]
 struct Entry {
+    has_outcome: bool,
     consecutive_failures: u32,
     /// (when, ok) outcomes in the sliding window.
     window: Vec<(Instant, bool)>,
@@ -29,7 +81,13 @@ pub struct Circuits {
     min_requests: u32,
     window: Duration,
     cooldown: Duration,
-    entries: HashMap<String, Entry>,
+    entries: HashMap<TargetKey, Entry>,
+}
+
+impl Default for Circuits {
+    fn default() -> Self {
+        Self::new(&FailoverConfig::default())
+    }
 }
 
 impl Circuits {
@@ -44,10 +102,10 @@ impl Circuits {
         }
     }
 
-    /// Whether the provider must be skipped now. A cooling circuit whose
+    /// Whether the target must be skipped now. A cooling circuit whose
     /// cooldown ended becomes half-open and lets one probe through.
-    pub fn is_open(&mut self, provider: &str, now: Instant) -> bool {
-        let entry = self.entries.entry(provider.to_string()).or_default();
+    pub fn is_open(&mut self, key: &TargetKey, now: Instant) -> bool {
+        let entry = self.entries.entry(key.clone()).or_default();
         match entry.open_until {
             Some(until) if now >= until => {
                 if entry.probing {
@@ -63,8 +121,9 @@ impl Circuits {
         }
     }
 
-    pub fn record_success(&mut self, provider: &str, now: Instant) {
-        let entry = self.entries.entry(provider.to_string()).or_default();
+    pub fn record_success(&mut self, key: &TargetKey, now: Instant) {
+        let entry = self.entries.entry(key.clone()).or_default();
+        entry.has_outcome = true;
         entry.consecutive_failures = 0;
         entry.open_until = None;
         entry.probing = false;
@@ -75,8 +134,9 @@ impl Circuits {
         entry.window.push((now, true));
     }
 
-    pub fn record_failure(&mut self, provider: &str, now: Instant, error: Option<String>) {
-        let entry = self.entries.entry(provider.to_string()).or_default();
+    pub fn record_failure(&mut self, key: &TargetKey, now: Instant, error: Option<String>) {
+        let entry = self.entries.entry(key.clone()).or_default();
+        entry.has_outcome = true;
         entry.consecutive_failures += 1;
         entry.probing = false;
         if let Some(error) = error {
@@ -102,25 +162,40 @@ impl Circuits {
         }
     }
 
-    pub fn state(&self, provider: &str, now: Instant) -> CircuitView {
-        match self.entries.get(provider) {
+    /// The state to draw for `key`. A target that was never requested is
+    /// `Unknown`; one whose cooldown has ended is `HalfOpen` even before the
+    /// probe request arrives, so the UI can show it is being checked.
+    pub fn state(&self, key: &TargetKey, now: Instant) -> CircuitView {
+        match self.entries.get(key) {
             Some(entry) => match entry.open_until {
                 Some(until) if now >= until => CircuitView::HalfOpen,
                 Some(until) => CircuitView::Open { until },
-                None => CircuitView::Closed,
+                None if entry.has_outcome => CircuitView::Closed,
+                None => CircuitView::Unknown,
             },
-            None => CircuitView::Closed,
+            None => CircuitView::Unknown,
         }
     }
 
-    pub fn last_error(&self, provider: &str) -> Option<String> {
-        self.entries
-            .get(provider)
-            .and_then(|e| e.last_error.clone())
+    pub fn last_error(&self, key: &TargetKey) -> Option<String> {
+        self.entries.get(key).and_then(|e| e.last_error.clone())
     }
 
-    /// The providers with any recorded outcome, for the UI's health column.
-    pub fn providers(&self) -> Vec<String> {
+    /// Health of one target, for the TUI's status dots.
+    pub fn health(&self, key: &TargetKey, now: Instant) -> TargetHealth {
+        let state = self.state(key, now);
+        let cooldown_left = match &state {
+            CircuitView::Open { until } => Some(until.saturating_duration_since(now)),
+            _ => None,
+        };
+        TargetHealth {
+            state,
+            cooldown_left,
+        }
+    }
+
+    /// Every recorded key, for callers that need the full set.
+    pub fn keys(&self) -> Vec<TargetKey> {
         self.entries.keys().cloned().collect()
     }
 }
@@ -140,52 +215,88 @@ mod tests {
         }
     }
 
+    fn key() -> TargetKey {
+        TargetKey::new("m", "p1", "m1")
+    }
+
+    #[test]
+    fn unknown_until_first_outcome() {
+        let mut circuits = Circuits::new(&config());
+        let now = Instant::now();
+        assert_eq!(circuits.state(&key(), now), CircuitView::Unknown);
+        assert!(!circuits.is_open(&key(), now));
+    }
+
     #[test]
     fn opens_after_consecutive_failures_and_recovers_half_open() {
         let mut circuits = Circuits::new(&config());
         let start = Instant::now();
+        let key = key();
         for i in 0..4 {
-            assert!(!circuits.is_open("p1", start + Duration::from_secs(i)));
-            circuits.record_failure("p1", start + Duration::from_secs(i), Some("e".into()));
+            assert!(!circuits.is_open(&key, start + Duration::from_secs(i)));
+            circuits.record_failure(&key, start + Duration::from_secs(i), Some("e".into()));
         }
-        assert!(circuits.is_open("p1", start + Duration::from_secs(5)));
+        assert_eq!(
+            circuits.state(&key, start + Duration::from_secs(5)),
+            CircuitView::Open {
+                until: start + Duration::from_secs(3) + Duration::from_secs(60)
+            }
+        );
+        assert!(circuits.is_open(&key, start + Duration::from_secs(5)));
         // Cooldown over: the first check is the half-open probe, the second is skipped.
         let after_cooldown = start + Duration::from_secs(70);
-        assert!(!circuits.is_open("p1", after_cooldown));
-        assert!(circuits.is_open("p1", after_cooldown));
+        assert_eq!(circuits.state(&key, after_cooldown), CircuitView::HalfOpen);
+        assert!(!circuits.is_open(&key, after_cooldown));
+        assert!(circuits.is_open(&key, after_cooldown));
         // Probe failed: open again.
-        circuits.record_failure("p1", after_cooldown, None);
-        assert!(circuits.is_open("p1", after_cooldown + Duration::from_secs(1)));
+        circuits.record_failure(&key, after_cooldown, None);
+        assert!(circuits.is_open(&key, after_cooldown + Duration::from_secs(1)));
         // Probe succeeded after the next cooldown: closed.
         let later = after_cooldown + Duration::from_secs(61);
-        assert_eq!(circuits.state("p1", later), CircuitView::HalfOpen);
-        assert!(!circuits.is_open("p1", later));
-        circuits.record_success("p1", later);
-        assert_eq!(circuits.state("p1", later), CircuitView::Closed);
-        assert!(!circuits.is_open("p1", later + Duration::from_secs(1)));
+        assert_eq!(circuits.state(&key, later), CircuitView::HalfOpen);
+        assert!(!circuits.is_open(&key, later));
+        circuits.record_success(&key, later);
+        assert_eq!(circuits.state(&key, later), CircuitView::Closed);
+        assert!(!circuits.is_open(&key, later + Duration::from_secs(1)));
     }
 
     #[test]
     fn opens_on_error_rate_with_min_requests() {
         let mut circuits = Circuits::new(&config());
         let start = Instant::now();
+        let key = key();
         // Fail, fail, succeed: max 2 consecutive failures, so only the rate
         // path can open the circuit. Nine samples stay below min_requests.
         let pattern = [false, false, true];
         for (i, ok) in pattern.iter().cycle().take(9).enumerate() {
             let at = start + Duration::from_secs(i as u64);
             if *ok {
-                circuits.record_success("p2", at);
+                circuits.record_success(&key, at);
             } else {
-                circuits.record_failure("p2", at, None);
+                circuits.record_failure(&key, at, None);
             }
         }
         assert_eq!(
-            circuits.state("p2", start + Duration::from_secs(9)),
+            circuits.state(&key, start + Duration::from_secs(9)),
             CircuitView::Closed
         );
         // The 10th sample: 7/10 failures exceed the 0.6 rate.
-        circuits.record_failure("p2", start + Duration::from_secs(9), None);
-        assert!(circuits.is_open("p2", start + Duration::from_secs(10)));
+        circuits.record_failure(&key, start + Duration::from_secs(9), None);
+        assert!(circuits.is_open(&key, start + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn same_provider_model_has_independent_circuits_per_mapped_model() {
+        let mut circuits = Circuits::new(&config());
+        let start = Instant::now();
+        let a = TargetKey::new("model-a", "p1", "remote");
+        let b = TargetKey::new("model-b", "p1", "remote");
+        for i in 0..4 {
+            circuits.record_failure(&a, start + Duration::from_secs(i), Some("boom".into()));
+        }
+        assert!(circuits.state(&a, start + Duration::from_secs(5)).is_open());
+        assert_eq!(circuits.state(&b, start + Duration::from_secs(5)), CircuitView::Unknown);
+        circuits.record_success(&b, start + Duration::from_secs(5));
+        assert_eq!(circuits.state(&b, start + Duration::from_secs(5)), CircuitView::Closed);
     }
 }

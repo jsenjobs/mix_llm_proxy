@@ -610,23 +610,28 @@ pub fn auth_headers(p: &Provider, protocol: Protocol) -> Vec<(&'static str, Stri
 }
 
 /// Probe `p`: an empty POST per protocol (404 = unsupported) and `GET /models`.
+///
+/// Only a 404 proves a protocol missing. Rate limits (429), auth errors
+/// (401/403), server errors (5xx), malformed-request errors (400/415/422) and
+/// transport/timeout failures all mean the endpoint exists but the empty probe
+/// could not complete, so the protocol is kept.
 pub async fn probe_provider(p: &Provider, client: &reqwest::Client) -> ProbeReport {
     let mut report = ProbeReport::default();
-    for protocol in [Protocol::Messages, Protocol::Responses, Protocol::Chat] {
-        let url = format!("{}{}", provider_base(p, protocol), protocol.suffix());
-        let mut request = client
-            .post(&url)
-            .timeout(PROBE_TIMEOUT)
-            .header("content-type", "application/json")
-            .body("{}");
-        for (name, value) in auth_headers(p, protocol) {
-            request = request.header(name, value);
-        }
-        match request.send().await {
-            Ok(response) if response.status() != reqwest::StatusCode::NOT_FOUND => {
-                report.protocols.insert(protocol);
-            }
-            _ => {}
+    // Probe the three endpoint families concurrently: some gateways take
+    // several seconds to answer a single empty POST, and sequential probes
+    // can stack into a minute or more.
+    let (messages, responses, chat) = tokio::join!(
+        probe_protocol(p, client, Protocol::Messages),
+        probe_protocol(p, client, Protocol::Responses),
+        probe_protocol(p, client, Protocol::Chat),
+    );
+    for (protocol, supported) in [
+        (Protocol::Messages, messages),
+        (Protocol::Responses, responses),
+        (Protocol::Chat, chat),
+    ] {
+        if supported {
+            report.protocols.insert(protocol);
         }
     }
     match fetch_models(p, client).await {
@@ -640,6 +645,24 @@ pub async fn probe_provider(p: &Provider, client: &reqwest::Client) -> ProbeRepo
     }
     report.usage = probe_usage(p, client).await;
     report
+}
+
+/// Whether one endpoint family exists, judged from an empty POST. Only 404
+/// proves it absent; every other response or transport failure keeps it.
+async fn probe_protocol(p: &Provider, client: &reqwest::Client, protocol: Protocol) -> bool {
+    let url = format!("{}{}", provider_base(p, protocol), protocol.suffix());
+    let mut request = client
+        .post(&url)
+        .timeout(PROBE_TIMEOUT)
+        .header("content-type", "application/json")
+        .body("{}");
+    for (name, value) in auth_headers(p, protocol) {
+        request = request.header(name, value);
+    }
+    match request.send().await {
+        Ok(response) => response.status() != reqwest::StatusCode::NOT_FOUND,
+        Err(_) => true,
+    }
 }
 
 async fn fetch_models(

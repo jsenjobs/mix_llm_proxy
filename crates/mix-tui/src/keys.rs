@@ -98,7 +98,7 @@ pub fn action_label(action: &str) -> &'static str {
         "item.move_down" => "下移排序",
         "item.toggle" => "开关选中项",
         "save" => "保存配置",
-        "refresh" => "刷新供应商协议与全部模型",
+        "refresh" => "刷新供应商（协议 / 模型 / 用量）",
         "logs.pause" => "暂停/继续日志",
         "logs.follow" => "日志恢复实时",
         "logs.errors" => "只看错误日志",
@@ -279,7 +279,7 @@ pub fn hint(config: &KeysConfig, page: crate::app::Page, pane: crate::app::Pane)
                 ("focus.enter", "进入详情"),
                 ("focus.back", "返回菜单"),
                 ("item.add", "新增"),
-                ("refresh", "刷新模型"),
+                ("refresh", "刷新供应商"),
                 ("item.delete", "删除"),
             ],
             Page::Models => &[
@@ -317,7 +317,7 @@ pub fn hint(config: &KeysConfig, page: crate::app::Page, pane: crate::app::Pane)
                 ("list.down", "移动"),
                 ("focus.enter", "编辑"),
                 ("focus.back", "返回列表"),
-                ("refresh", "刷新模型"),
+                ("refresh", "刷新供应商"),
                 ("item.delete", "删除"),
             ],
             Page::Models => &[
@@ -460,7 +460,7 @@ mod tests {
 
         let providers_detail = hint(&vim, Page::Providers, Pane::Detail);
         assert!(
-            providers_detail.contains("r 刷新模型"),
+            providers_detail.contains("r 刷新供应商"),
             "{providers_detail}"
         );
         let harness_detail = hint(&vim, Page::Agents, Pane::Detail);

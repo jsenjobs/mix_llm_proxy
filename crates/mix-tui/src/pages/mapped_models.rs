@@ -8,6 +8,7 @@ use nsh_core::prelude::*;
 
 use crate::app::{Page, Pane, Ui, state};
 use crate::components::{self, RowSelection, Tone, badge, empty, list_row};
+use crate::pages::health as circuit_health;
 
 pub fn mapped_models_page() -> impl IntoElement {
     let ui = state();
@@ -221,6 +222,7 @@ fn chain_view(ui: Rc<Ui>) -> impl IntoElement {
         return empty("还没有目标。按 a 从供应商模型中选择一个。").into_element();
     }
     let (start, end) = components::window(chain.len(), cursor, rows.get().max(1));
+    let health_map = ui.circuit_health.get();
     let mut list = view().flex_col();
     for position in start..end {
         let target = &chain[position];
@@ -247,6 +249,18 @@ fn chain_view(ui: Rc<Ui>) -> impl IntoElement {
         let draft_cursor = ui.draft;
         let pane = ui.pane;
         let model = name.clone();
+        let circuit_key = mix_core::circuit::TargetKey::new(
+            name.clone(),
+            target.provider.clone(),
+            target.model.clone(),
+        );
+        let circuit_health = health_map
+            .get(&circuit_key)
+            .copied()
+            .unwrap_or(mix_core::circuit::TargetHealth {
+                state: mix_core::circuit::CircuitView::Unknown,
+                cooldown_left: None,
+            });
         list = list.child(
             list_row(
                 row_selection,
@@ -262,6 +276,7 @@ fn chain_view(ui: Rc<Ui>) -> impl IntoElement {
                             .text_size(px(11.0))
                             .text_color(nsh_base::theme().muted_foreground),
                     )
+                    .child(circuit_health::target_dot(circuit_health))
                     .child(
                         text(format!("{}/{}", target.provider, target.model))
                             .text_size(px(12.0))

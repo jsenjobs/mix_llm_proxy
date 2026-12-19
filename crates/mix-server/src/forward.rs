@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, StatusCode};
 use bytes::Bytes;
-use mix_core::circuit::Circuits;
+use mix_core::circuit::{Circuits, TargetKey};
 use mix_core::config::{Config, Provider};
 use mix_core::logstore::{AttemptRecord, LogWriter, RequestRecord};
 use mix_core::probe::provider_base;
@@ -244,17 +244,24 @@ pub async fn execute(
         let attempt_number = index as u32 + 1;
         let started = Instant::now();
         let mut attempt_io: Option<FailureIo> = None;
+        let circuit_key = TargetKey::new(&ctx.external_model, &target.provider, &target.model);
         {
             let mut circuits = state.circuits.lock().unwrap();
-            if circuits.is_open(&target.provider, Instant::now()) {
-                let error = circuits.last_error(&target.provider);
+            if circuits.is_open(&circuit_key, Instant::now()) {
+                let error = circuits.last_error(&circuit_key);
+                // A skipped attempt is not an upstream error: mark it so the
+                // log and the detail modal can tell "熔断跳过" apart from a
+                // real failure. The last error is kept in last_errors for the
+                // final 503 summary only.
                 attempts.push(AttemptLog {
                     attempt: attempt_number,
                     provider: target.provider.clone(),
                     model: target.model.clone(),
                     status_code: None,
                     outcome: "circuit_open",
-                    error_message: error.clone(),
+                    // The skip itself is explained by the outcome; keep the
+                    // last real error for the final 503 summary instead.
+                    error_message: None,
                     first_token_ms: None,
                     duration_ms: 0,
                     request_body: None,
@@ -294,7 +301,7 @@ pub async fn execute(
                     .circuits
                     .lock()
                     .unwrap()
-                    .record_success(&target.provider, Instant::now());
+                    .record_success(&circuit_key, Instant::now());
                 attempts.push(AttemptLog {
                     attempt: attempt_number,
                     provider: target.provider.clone(),
@@ -348,7 +355,7 @@ pub async fn execute(
                     .circuits
                     .lock()
                     .unwrap()
-                    .record_success(&target.provider, Instant::now());
+                    .record_success(&circuit_key, Instant::now());
                 attempts.push(AttemptLog {
                     attempt: attempt_number,
                     provider: target.provider.clone(),
@@ -471,11 +478,11 @@ pub async fn execute(
                     request_body: attempt_io.as_ref().map(|io| io.request_body.clone()),
                     response_body: attempt_io.as_ref().and_then(|io| io.response_body.clone()),
                 });
-                state.circuits.lock().unwrap().record_failure(
-                    &target.provider,
-                    Instant::now(),
-                    error.clone(),
-                );
+                state
+                    .circuits
+                    .lock()
+                    .unwrap()
+                    .record_failure(&circuit_key, Instant::now(), error.clone());
                 if let Some(error) = error {
                     last_errors.push(format!("{}: {error}", target.provider));
                 }

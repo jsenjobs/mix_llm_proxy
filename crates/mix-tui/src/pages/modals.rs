@@ -40,8 +40,8 @@ pub fn modal_root(ui: Rc<Ui>) -> impl IntoElement {
             )
             .into_element();
         }
-        if let Some((row, attempts)) = detail.get() {
-            return detail_modal(row, attempts).into_element();
+        if let Some((row, attempts, circuits)) = detail.get() {
+            return detail_modal(row, attempts, circuits).into_element();
         }
         view().into_element()
     })
@@ -60,6 +60,7 @@ pub fn chooser_root(ui: Rc<Ui>) -> impl IntoElement {
 pub fn detail_modal(
     row: mix_core::logstore::RequestRow,
     attempts: Vec<mix_core::logstore::AttemptRecord>,
+    target_circuits: Vec<mix_core::circuit::TargetHealth>,
 ) -> impl IntoElement {
     let ok = row.status_code > 0 && row.status_code < 400;
     let harness = match (
@@ -186,6 +187,15 @@ pub fn detail_modal(
         ))
         .text_size(px(12.0)),
     ));
+    let all_circuit_open = row.circuit_skipped(&attempts);
+    if all_circuit_open {
+        body = body.child(components::key_value(
+            "跳过",
+            text("全部目标熔断中，本次请求未发往任何上游")
+                .text_size(px(12.0))
+                .text_color(nsh_base::theme().muted_foreground),
+        ));
+    }
     if let Some(error) = &row.error_message {
         body = body.child(components::key_value(
             "错误",
@@ -207,11 +217,47 @@ pub fn detail_modal(
                 .text_color(nsh_base::theme().muted_foreground),
         );
     }
-    for attempt in &attempts {
+    for (index, attempt) in attempts.iter().enumerate() {
+        // A circuit-open attempt was skipped without touching the upstream:
+        // it is neither a failure (red) nor a success (green).
+        let circuit_skipped = attempt.outcome == "circuit_open";
         let succeeded = attempt.outcome == "ok"
             || attempt
                 .status_code
                 .is_some_and(|code| code > 0 && code < 400);
+        let badge_tone = if circuit_skipped {
+            Tone::HalfOpen
+        } else if succeeded {
+            Tone::Good
+        } else {
+            Tone::Warn
+        };
+        let outcome_label = if circuit_skipped {
+            "熔断跳过（冷却中，未请求上游）"
+        } else {
+            attempt.outcome.as_str()
+        };
+        let circuit_view = target_circuits.get(index);
+        let mut detail_text = if circuit_skipped {
+            outcome_label.to_string()
+        } else {
+            format!(
+                "{} · {} · {}{}ms",
+                attempt.status_code.unwrap_or(0),
+                outcome_label,
+                attempt
+                    .first_token_ms
+                    .map(|ms| format!("首字 {ms}ms/"))
+                    .unwrap_or_default(),
+                attempt.duration_ms
+            )
+        };
+        if let Some(health) = circuit_view
+            && !circuit_skipped
+        {
+            detail_text.push_str(&format!(" · 熔断 {}", crate::pages::health::target_label(*health)));
+        }
+        let error_text = attempt.error_message.clone().unwrap_or_else(|| "—".into());
         let mut card = view()
             .flex_col()
             .gap_1()
@@ -224,10 +270,7 @@ pub fn detail_modal(
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(badge(
-                        format!("#{}", attempt.attempt),
-                        if succeeded { Tone::Good } else { Tone::Warn },
-                    ))
+                    .child(badge(format!("#{}", attempt.attempt), badge_tone))
                     .child(
                         text(format!("{} / {}", attempt.provider, attempt.model))
                             .text_size(px(13.0))
@@ -235,24 +278,15 @@ pub fn detail_modal(
                     )
                     .child(view().flex_1())
                     .child(
-                        text(format!(
-                            "{} · {} · {}{}ms",
-                            attempt.status_code.unwrap_or(0),
-                            attempt.outcome,
-                            attempt
-                                .first_token_ms
-                                .map(|ms| format!("首字 {ms}ms/"))
-                                .unwrap_or_default(),
-                            attempt.duration_ms
-                        ))
-                        .text_size(px(11.0))
-                        .text_color(nsh_base::theme().muted_foreground),
+                        text(detail_text)
+                            .text_size(px(11.0))
+                            .text_color(nsh_base::theme().muted_foreground),
                     ),
             )
             .child(
-                text(attempt.error_message.clone().unwrap_or_else(|| "—".into()))
+                text(error_text)
                     .text_size(px(11.0))
-                    .text_color(if succeeded {
+                    .text_color(if succeeded || circuit_skipped {
                         nsh_base::theme().muted_foreground
                     } else {
                         nsh_base::theme().destructive

@@ -76,6 +76,13 @@ impl Page {
     }
 }
 
+/// The log-detail modal payload: request row, attempts, per-attempt circuits.
+pub type LogDetail = (
+    mix_core::logstore::RequestRow,
+    Vec<mix_core::logstore::AttemptRecord>,
+    Vec<mix_core::circuit::TargetHealth>,
+);
+
 /// Signals shared by every page. nsh signals are runtime objects, so this
 /// lives in a thread-local installed once per engine.
 pub struct Ui {
@@ -104,17 +111,16 @@ pub struct Ui {
     pub detail_rows: Signal<usize>,
     /// Set by the quit action; read by the host loop.
     pub quit_flag: QuitFlag,
-    /// Per-provider health line ("正常" / "冷却中 · 12s" / "半开探测").
-    pub health: Signal<std::collections::BTreeMap<String, String>>,
+    /// Per-target circuit state, keyed by `(mapped_model, provider, model)`,
+    /// refreshed continuously from the gateway's circuit breaker.
+    pub circuit_health: Signal<
+        std::collections::BTreeMap<mix_core::circuit::TargetKey, mix_core::circuit::TargetHealth>,
+    >,
     /// The `?` help overlay is showing.
     pub help_open: Signal<bool>,
-    /// The log detail modal: the request row and its attempts, when open.
-    pub detail: Signal<
-        Option<(
-            mix_core::logstore::RequestRow,
-            Vec<mix_core::logstore::AttemptRecord>,
-        )>,
-    >,
+    /// The log detail modal: the request row, its attempts and each
+    /// attempt's current circuit health, when open.
+    pub detail: Signal<Option<LogDetail>>,
     /// In-progress multi-field editor state; one shape for every modal.
     pub kit: Signal<Option<crate::kit::KitState>>,
     /// The option chooser opened above the active form, if any.
@@ -164,6 +170,11 @@ thread_local! {
 pub type QuitFlag = std::sync::Arc<std::sync::atomic::AtomicBool>;
 
 /// The UI signals, created on first access inside the engine.
+/// The installed gateway handle, for tests that need to drive circuit state.
+pub fn gateway_for_tests() -> Arc<Gateway> {
+    gateway()
+}
+
 pub fn state() -> std::rc::Rc<Ui> {
     UI.with(|slot| {
         slot.get_or_init(|| {
@@ -192,7 +203,7 @@ pub fn state() -> std::rc::Rc<Ui> {
                 list_rows: signal(12),
                 detail_rows: signal(12),
                 quit_flag: quit_flag(),
-                health: signal(Default::default()),
+                circuit_health: signal(Default::default()),
                 help_open: signal(false),
                 detail: nsh_core::element::reactive::signal_with(
                     None,
@@ -1182,38 +1193,31 @@ fn install_keys() {
 
     // Refresh takeover status on first mount.
     crate::pages::refresh_takeover(&ui);
-    // Provider health from the circuit breaker, refreshed continuously
-    // without touching the signal when nothing changed.
+    // Per-target circuit health from the circuit breaker, refreshed
+    // continuously without touching the signal when nothing changed.
     let health_ui = ui.clone();
     set_interval(std::time::Duration::from_millis(400), move || {
+        let config = health_ui.gateway.config.load();
+        let mut keys: Vec<mix_core::circuit::TargetKey> = Vec::new();
+        for (name, model) in &config.mapped_models {
+            for target in &model.targets {
+                keys.push(mix_core::circuit::TargetKey::new(
+                    name.clone(),
+                    target.provider.clone(),
+                    target.model.clone(),
+                ));
+            }
+        }
+        drop(config);
         let circuits = health_ui.gateway.circuits.lock().unwrap();
         let now = std::time::Instant::now();
         let mut map = std::collections::BTreeMap::new();
-        let names: Vec<String> = health_ui
-            .gateway
-            .config
-            .load()
-            .providers
-            .keys()
-            .cloned()
-            .collect();
-        for name in names {
-            let status = match circuits.state(&name, now) {
-                mix_core::circuit::CircuitView::Closed => "正常".to_string(),
-                mix_core::circuit::CircuitView::HalfOpen => "半开探测".to_string(),
-                mix_core::circuit::CircuitView::Open { until } => {
-                    let left = until.saturating_duration_since(now).as_secs();
-                    match circuits.last_error(&name) {
-                        Some(error) => format!("冷却中 {left}s · {}", shorten(&error, 36)),
-                        None => format!("冷却中 {left}s"),
-                    }
-                }
-            };
-            map.insert(name, status);
+        for key in keys {
+            map.insert(key.clone(), circuits.health(&key, now));
         }
         drop(circuits);
-        if health_ui.health.get_untracked() != map {
-            health_ui.health.set(map);
+        if health_ui.circuit_health.get_untracked() != map {
+            health_ui.circuit_health.set(map);
         }
     });
     // Re-probe providers' usage on a slow timer (and when a window resets).
@@ -1308,13 +1312,4 @@ fn install_keys() {
             }
         }
     });
-}
-
-fn shorten(text: &str, limit: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= limit {
-        return text.to_string();
-    }
-    let head: String = chars[..limit.saturating_sub(1)].iter().collect();
-    format!("{head}…")
 }

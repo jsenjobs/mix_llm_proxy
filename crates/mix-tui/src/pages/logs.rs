@@ -156,7 +156,15 @@ fn list_view(rows: Vec<mix_core::logstore::RequestRow>) -> impl IntoElement {
     let mut list = view().flex_col();
     for position in start..end {
         let row = &rows[position];
-        let tone = if row.status_code >= 500 {
+        let attempts = ui
+            .gateway
+            .logs
+            .attempts(&row.request_id)
+            .unwrap_or_default();
+        let circuit_skipped = row.circuit_skipped(&attempts);
+        let tone = if circuit_skipped {
+            Tone::HalfOpen
+        } else if row.status_code >= 500 {
             Tone::Warn
         } else if row.status_code >= 400 {
             Tone::Muted
@@ -187,12 +195,17 @@ fn list_view(rows: Vec<mix_core::logstore::RequestRow>) -> impl IntoElement {
                             .text_color(nsh_base::theme().muted_foreground),
                     )
                     .child(
-                        text(row.status_code.to_string())
+                        text(if circuit_skipped {
+                            "熔断".to_string()
+                        } else {
+                            row.status_code.to_string()
+                        })
                             .w(px(50.0))
                             .flex_shrink_0()
                             .text_size(px(10.0))
                             .text_color(match tone {
                                 Tone::Good => nsh_base::theme().primary,
+                                Tone::HalfOpen => nsh_base::theme().chart_3,
                                 Tone::Warn => nsh_base::theme().destructive,
                                 Tone::Accent | Tone::Muted => nsh_base::theme().muted_foreground,
                             }),

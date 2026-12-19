@@ -16,6 +16,9 @@ pub enum Tone {
     Warn,
     Muted,
     Accent,
+    /// Yellow: used for the half-open circuit state (cooldown ended, the
+    /// next request is a probe).
+    HalfOpen,
 }
 
 impl Tone {
@@ -23,13 +26,19 @@ impl Tone {
     /// accents and neutral tones become its default foreground, so the
     /// terminal's own theme keeps every label readable.
     fn color(self) -> AdaptiveColor {
-        let theme = nsh_base::theme();
-        match self {
-            Tone::Good => theme.chart_2,
-            Tone::Warn => theme.destructive,
-            Tone::Accent => theme.primary,
-            Tone::Muted => theme.foreground,
-        }
+        tone_color(self)
+    }
+}
+
+/// The ink for a tone; shared with the status-dot helpers.
+pub fn tone_color(tone: Tone) -> AdaptiveColor {
+    let theme = nsh_base::theme();
+    match tone {
+        Tone::Good => theme.chart_2,
+        Tone::Warn => theme.destructive,
+        Tone::Accent => theme.primary,
+        Tone::Muted => theme.muted_foreground,
+        Tone::HalfOpen => theme.chart_3,
     }
 }
 

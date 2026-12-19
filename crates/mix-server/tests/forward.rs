@@ -11,6 +11,7 @@ use mix_core::config::{
     Target,
 };
 use mix_core::logstore::{LogFilter, LogStore};
+use mix_core::circuit::Circuits;
 use mix_server::{AppState, ServerHandle};
 use serde_json::{Value, json};
 
@@ -78,6 +79,7 @@ struct Harness {
     handle: ServerHandle,
     base: String,
     logs: Arc<LogStore>,
+    circuits: Arc<std::sync::Mutex<Circuits>>,
     _dir: tempfile::TempDir,
 }
 
@@ -91,12 +93,14 @@ async fn harness(config: Config) -> Harness {
     let shared: mix_core::config::SharedConfig = Arc::new(arc_swap::ArcSwap::from_pointee(config));
     let state = AppState::new(shared, LogStore::open(&dir.path().join("logs.db")).unwrap());
     state.scripts.store(Arc::new(scripts));
+    let circuits = state.circuits.clone();
     let handle = mix_server::start(state, "127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", handle.addr);
     Harness {
         handle,
         base,
         logs,
+        circuits,
         _dir: dir,
     }
 }
@@ -874,4 +878,86 @@ async fn failed_target_can_store_detailed_request_and_response() {
             .contains("captured upstream failure")
     );
     assert!(attempts[1].request_body.is_none());
+}
+
+#[tokio::test]
+async fn circuit_opens_per_mapped_model_and_provider_model() {
+    // p1 fails five times: the 4th opens the circuit after the request, the
+    // 5th is already skipped (threshold 4).
+    let p1 = start((0..5)
+        .map(|_| Reply::Json {
+            status: 500,
+            body: json!({"error": {"message": "p1 is down"}}),
+        })
+        .collect())
+    .await;
+    let p2 = start(vec![])
+    .await;
+    let harness = harness(config_for(&[("p1", &p1.url), ("p2", &p2.url)], |cfg| {
+        // A second mapped model routes to the same provider model on p2.
+        let mut other = MappedModel::default();
+        other.targets.push(Target {
+            provider: "p2".into(),
+            model: "p2-remote".into(),
+            ..Target::default()
+        });
+        cfg.mapped_models.insert("m2".into(), other);
+        for harness in ["claude", "codex", "opencode"] {
+            let configs = cfg.agents.get_mut(harness).unwrap();
+            configs.configs[0].mapped_models.push("m2".into());
+        }
+    }))
+    .await;
+
+    // Four failures open the circuit for (m, p1, p1-remote).
+    for _ in 0..5 {
+        let (status, _, _) = harness
+            .post(
+                "/claude/default/v1/messages",
+                json!({"model": "m", "messages": []}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "p2 should rescue every request");
+    }
+    let p1_hits_after_open = *p1.hits.lock().unwrap();
+    assert_eq!(p1_hits_after_open, 4);
+
+    // The next request skips p1 without contacting it and logs circuit_open.
+    let (status, _, _) = harness
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "m", "messages": []}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(*p1.hits.lock().unwrap(), 4, "open target must be skipped");
+    let rows = harness
+        .logs
+        .recent(10, &LogFilter::default())
+        .unwrap();
+    let latest = rows.first().unwrap();
+    let attempts = harness.logs.attempts(&latest.request_id).unwrap();
+    assert_eq!(attempts[0].outcome, "circuit_open");
+    assert_eq!(attempts[0].provider, "p1");
+    assert_eq!(attempts[1].outcome, "success");
+    assert!(attempts[0].error_message.is_none());
+
+    // m2's target on p2 is its own circuit, untouched by m's failures.
+    let (status, _, _) =
+        harness
+            .post(
+                "/claude/default/v1/messages",
+                json!({"model": "m2", "messages": []}),
+            )
+            .await;
+    assert_eq!(status, StatusCode::OK);
+    let circuits = harness.circuits.lock().unwrap();
+    let now = std::time::Instant::now();
+    let m_p1 = mix_core::circuit::TargetKey::new("m", "p1", "p1-remote");
+    let m2_p2 = mix_core::circuit::TargetKey::new("m2", "p2", "p2-remote");
+    assert!(circuits.state(&m_p1, now).is_open());
+    assert_eq!(
+        circuits.state(&m2_p2, now),
+        mix_core::circuit::CircuitView::Closed
+    );
 }

@@ -1,6 +1,7 @@
 //! The six pages plus the actions their key bindings call.
 
 pub mod agents;
+pub mod health;
 pub mod logs;
 pub mod mapped_models;
 pub mod modals;
@@ -245,7 +246,21 @@ pub fn open_log_detail(ui: &Rc<Ui>) {
         .logs
         .attempts(&row.request_id)
         .unwrap_or_default();
-    ui.detail.set(Some((row, attempts)));
+    let now = std::time::Instant::now();
+    let circuits = ui.gateway.circuits.lock().unwrap();
+    let target_circuits = attempts
+        .iter()
+        .map(|attempt| {
+            let key = mix_core::circuit::TargetKey::new(
+                &row.external_model,
+                &attempt.provider,
+                &attempt.model,
+            );
+            circuits.health(&key, now)
+        })
+        .collect();
+    drop(circuits);
+    ui.detail.set(Some((row, attempts, target_circuits)));
 }
 
 /// Move the cursor to the first (`last = false`) or last row of the page.
