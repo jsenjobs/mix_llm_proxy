@@ -96,11 +96,17 @@ cat >"$DSH_HOME/profiles/tui/cordis.patch.yml" <<YAML
       mix-llm-proxy:
         api: anthropic-messages
         displayName: mix-llm-proxy
-        baseURL: http://127.0.0.1:$GATEWAY_PORT/dsh/default/v1
+        baseURL: http://127.0.0.1:$GATEWAY_PORT/dsh/default
         apiKeyEnv: MIX_LLM_PROXY_API_KEY
         models:
           - id: m
             name: m
+            reasoningEfforts:
+              off: null
+              low: low
+              medium: medium
+              high: high
+              max: max
 - id: agent-default-model
   config:
     provider: mix-llm-proxy
@@ -108,11 +114,8 @@ cat >"$DSH_HOME/profiles/tui/cordis.patch.yml" <<YAML
 YAML
 cat >"$DSH_HOME/.credentials.yaml" <<YAML
 version: 1
-records:
-  MIX_LLM_PROXY_API_KEY:
-    kind: api-key
-    payload:
-      value: PROXY_MANAGED
+refs:
+  MIX_LLM_PROXY_API_KEY: PROXY_MANAGED
 YAML
 mkdir -p "$WORK/.dsh-tui"
 cat >"$WORK/.dsh-tui/model.json" <<JSON

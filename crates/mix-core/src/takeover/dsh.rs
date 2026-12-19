@@ -28,6 +28,15 @@ fn route_models(config: &Config, profile: &AgentConfig) -> Vec<Value> {
             if let Some(window) = model.context_window {
                 entry.insert(Value::from("contextWindow"), Value::from(window));
             }
+            // Without reasoning metadata dsh treats a hand-declared model as
+            // non-reasoning and offers no effort selector.
+            let mut efforts = Mapping::new();
+            efforts.insert(Value::from("off"), Value::Null);
+            efforts.insert(Value::from("low"), Value::from("low"));
+            efforts.insert(Value::from("medium"), Value::from("medium"));
+            efforts.insert(Value::from("high"), Value::from("high"));
+            efforts.insert(Value::from("max"), Value::from("max"));
+            entry.insert(Value::from("reasoningEfforts"), Value::Mapping(efforts));
             Some(Value::Mapping(entry))
         })
         .collect()
@@ -76,7 +85,9 @@ fn managed_patch(
         let mut route = Mapping::new();
         route.insert(Value::from("api"), Value::from("anthropic-messages"));
         route.insert(Value::from("displayName"), Value::from(ROUTE_NAME));
-        route.insert(Value::from("baseURL"), Value::from(format!("{base}/v1")));
+        // pi-ai's Anthropic client appends `/v1/messages` itself, so the
+        // configured base must stop before our `/v1` endpoint segment.
+        route.insert(Value::from("baseURL"), Value::from(base));
         route.insert(Value::from("apiKeyEnv"), Value::from(CREDENTIAL_REF));
         route.insert(Value::from("models"), Value::Sequence(models));
         providers.insert(Value::from(ROUTE_NAME), Value::Mapping(route));
@@ -133,6 +144,23 @@ fn credentials_document(original: &str, token: &str) -> Result<String, TakeoverE
         records.remove(CREDENTIAL_REF);
     }
     serde_yaml::to_string(&doc).map_err(|e| TakeoverError::Yaml(e.to_string()))
+}
+
+fn managed_base_url(patch: &str, expected: &str) -> bool {
+    serde_yaml::from_str::<Vec<Value>>(patch)
+        .ok()
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry.get("id").and_then(Value::as_str) == Some("llm-pi-ai"))
+                .and_then(|entry| entry.get("config"))
+                .and_then(|config| config.get("providers"))
+                .and_then(|providers| providers.get(ROUTE_NAME))
+                .and_then(|provider| provider.get("baseURL"))
+                .and_then(Value::as_str)
+                .map(|url| url == expected)
+        })
+        .unwrap_or(false)
 }
 
 fn model_json(original: &str, profile: &AgentConfig) -> String {
@@ -221,7 +249,7 @@ pub fn status(paths: &TakeoverPaths, config: &Config) -> TakeoverStatus {
     if !patch.contains(ROUTE_NAME) {
         return TakeoverStatus::PendingApply;
     }
-    if patch.contains(&format!("{base}/v1")) && model_ok {
+    if managed_base_url(&patch, &base) && model_ok {
         TakeoverStatus::Applied
     } else {
         TakeoverStatus::Drifted

@@ -268,17 +268,44 @@ fn dsh_apply_writes_route_credentials_and_model_choice() {
     takeover::apply(&paths, &config, AgentKind::Dsh).unwrap();
     let patch_text = fs::read_to_string(&patch).unwrap();
     assert!(patch_text.contains("mix-llm-proxy"));
-    assert!(
-        patch_text.contains("http://127.0.0.1:15722/dsh/default/v1"),
-        "{patch_text}"
-    );
     assert!(patch_text.contains("anthropic-messages"));
     assert!(patch_text.contains("MIX_LLM_PROXY_API_KEY"));
-    assert!(
-        patch_text.contains("models:"),
-        "manual routes need a model list:\n{patch_text}"
+    let entries: Vec<serde_yaml::Value> = serde_yaml::from_str(&patch_text).unwrap();
+    let provider = entries
+        .iter()
+        .find(|entry| entry.get("id").and_then(serde_yaml::Value::as_str) == Some("llm-pi-ai"))
+        .and_then(|entry| entry.get("config"))
+        .and_then(|config| config.get("providers"))
+        .and_then(|providers| providers.get("mix-llm-proxy"))
+        .expect("mix-llm-proxy provider");
+    // pi-ai's Anthropic client appends /v1/messages to baseURL.
+    assert_eq!(
+        provider.get("baseURL").and_then(serde_yaml::Value::as_str),
+        Some("http://127.0.0.1:15722/dsh/default"),
+        "{patch_text}"
     );
-    assert!(patch_text.contains("id: m"));
+    let model = provider
+        .get("models")
+        .and_then(|models| models.get(0))
+        .expect("model entry");
+    assert_eq!(model.get("id").and_then(serde_yaml::Value::as_str), Some("m"));
+    let efforts = model
+        .get("reasoningEfforts")
+        .and_then(serde_yaml::Value::as_mapping)
+        .expect("reasoningEfforts");
+    assert_eq!(efforts.get("off"), Some(&serde_yaml::Value::Null));
+    assert_eq!(
+        efforts.get("low").and_then(serde_yaml::Value::as_str),
+        Some("low")
+    );
+    assert_eq!(
+        efforts.get("high").and_then(serde_yaml::Value::as_str),
+        Some("high")
+    );
+    assert_eq!(
+        efforts.get("max").and_then(serde_yaml::Value::as_str),
+        Some("max")
+    );
     // The tui choice file decides what dsh-tui actually uses.
     let model_json: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&model_file).unwrap()).unwrap();
