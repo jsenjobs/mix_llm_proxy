@@ -375,6 +375,41 @@ fn overview_keeps_harness_icon_and_name_on_one_line() {
 }
 
 #[test]
+fn overview_shows_24h_token_duration_and_qps_stats() {
+    let _serial = lock();
+    let dir = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("MIX_LLM_PROXY_HOME", dir.path().join("data")) };
+    let home = mix_core::config::Config::home();
+    std::fs::create_dir_all(&home).unwrap();
+    let store =
+        mix_core::logstore::LogStore::open(&mix_core::config::Config::database_path()).unwrap();
+    let writer = store.writer();
+    writer.request(&mix_core::logstore::RequestRecord {
+        request_id: "overview-stats-1".into(),
+        started_at_ms: mix_core::logstore::now_ms(),
+        protocol: mix_core::protocol::Protocol::Chat,
+        external_model: "stats-model".into(),
+        stream: true,
+        status_code: 200,
+        attempts: 1,
+        input_tokens: Some(1_500_000),
+        output_tokens: Some(500_000),
+        first_token_ms: Some(200),
+        duration_ms: 600,
+        ..mix_core::logstore::RequestRecord::default()
+    });
+    writer.flush();
+    drop(store);
+    let (mut view, _rx, mut terminal) = surface(dir.path());
+    let contents = squeeze(&draw_until(&mut view, &mut terminal, "2.0M"));
+    assert!(contents.contains("24hToken"), "{contents}");
+    assert!(contents.contains("2.0M"), "{contents}");
+    assert!(contents.contains("600ms"), "{contents}");
+    assert!(contents.contains("QPS"), "{contents}");
+    assert!(contents.contains("0.02"), "{contents}");
+}
+
+#[test]
 fn providers_page_lists_configured_providers() {
     let _serial = lock();
     let dir = tempfile::tempdir().unwrap();
@@ -1548,8 +1583,11 @@ fn log_list_shows_time_tokens_and_generation_speed() {
         "{contents}"
     );
     assert!(contents.contains("↑1.5k↓100"), "{contents}");
-    assert!(contents.contains("55.6tok/s"), "{contents}");
+    assert!(contents.contains("55.6tps"), "{contents}");
     assert!(contents.contains("200ms"), "{contents}");
+    assert!(contents.contains("1.6k"), "{contents}");
+    assert!(contents.contains("QPS"), "{contents}");
+    assert!(contents.contains("200ms·55.6tps·↑1.5k↓100"), "{contents}");
 }
 
 #[test]

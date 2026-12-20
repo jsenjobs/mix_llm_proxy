@@ -38,17 +38,27 @@ pub fn logs_page() -> impl IntoElement {
                     } else {
                         badge("实时".into(), Tone::Good).into_element()
                     }
-                }))
+                })),
+            view()
+                .flex_col()
+                .flex_grow(1.0)
+                .min_h(px(0.0))
                 .child(
                     text(move || {
                         let _ = tick.get();
                         let since = mix_core::logstore::now_ms() - 24 * 3600 * 1000;
                         match stats_gateway.logs.stats_since(since) {
                             Ok(stats) => format!(
-                                "近24h {} · 成功 {} · 转移 {} · 首字 {} · 输出 {} · ↑{} ↓{}",
+                                "近24h{}·成功{}·转移{}·总Token{}·平均{}·QPS{}·首字{}·{}·↑{}↓{}",
                                 stats.total,
                                 stats.ok,
                                 stats.failover,
+                                crate::format::tokens(stats.total_tokens),
+                                stats
+                                    .avg_duration_ms
+                                    .map(|ms| crate::format::duration(ms as i64))
+                                    .unwrap_or_else(|| "—".into()),
+                                crate::format::qps(stats.qps),
                                 stats
                                     .avg_first_token_ms
                                     .map(|ms| crate::format::duration(ms as i64))
@@ -63,11 +73,7 @@ pub fn logs_page() -> impl IntoElement {
                     .text_size(px(10.0))
                     .text_color(nsh_base::theme().muted_foreground)
                     .truncate(),
-                ),
-            view()
-                .flex_col()
-                .flex_grow(1.0)
-                .min_h(px(0.0))
+                )
                 .child(log_header())
                 .child(components::list_body(
                     ui.list_rows,

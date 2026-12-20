@@ -132,9 +132,16 @@ pub struct Stats {
     pub ok: u64,
     pub failover: u64,
     pub avg_first_token_ms: Option<f64>,
+    /// Average total request duration over recorded requests with a
+    /// positive duration.
+    pub avg_duration_ms: Option<f64>,
+    /// Requests per second over the most recent 60 seconds of the window.
+    pub qps: Option<f64>,
     pub output_tokens_per_sec: Option<f64>,
     pub input_tokens: i64,
     pub output_tokens: i64,
+    /// Sum of input and output tokens in the window.
+    pub total_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_creation_tokens: i64,
 }
@@ -336,21 +343,40 @@ impl LogStore {
 
     pub fn stats_since(&self, since_ms: i64) -> rusqlite::Result<Stats> {
         let connection = self.reader()?;
+        let now = now_ms();
+        let qps_since = (now - 60_000).max(since_ms);
+        let qps_window_ms = (now - qps_since).max(1_000);
         let (
             total,
             ok,
             failover,
             avg,
+            avg_duration,
             input_tokens,
             output_tokens,
             cache_read_tokens,
             cache_creation_tokens,
             generated_tokens,
             generation_ms,
-        ): (i64, i64, i64, Option<f64>, i64, i64, i64, i64, i64, i64) = connection.query_row(
+            recent_requests,
+        ): (
+            i64,
+            i64,
+            i64,
+            Option<f64>,
+            Option<f64>,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = connection.query_row(
             "SELECT COUNT(*), COALESCE(SUM(status_code < 400 AND status_code > 0 \
              AND COALESCE(error_message, '') = ''), 0), \
              COALESCE(SUM(failover), 0), AVG(first_token_ms), \
+             AVG(CASE WHEN duration_ms > 0 THEN duration_ms END), \
              COALESCE(SUM(COALESCE(input_tokens, 0)), 0), \
              COALESCE(SUM(COALESCE(output_tokens, 0)), 0), \
              COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0), \
@@ -358,9 +384,10 @@ impl LogStore {
              COALESCE(SUM(CASE WHEN output_tokens > 0 AND duration_ms > COALESCE(first_token_ms, 0) \
                       THEN output_tokens ELSE 0 END), 0), \
              COALESCE(SUM(CASE WHEN output_tokens > 0 AND duration_ms > COALESCE(first_token_ms, 0) \
-                      THEN duration_ms - COALESCE(first_token_ms, 0) ELSE 0 END), 0) \
-             FROM requests WHERE started_at_ms >= ?",
-            [since_ms],
+                      THEN duration_ms - COALESCE(first_token_ms, 0) ELSE 0 END), 0), \
+             COALESCE(SUM(CASE WHEN started_at_ms >= ?2 THEN 1 ELSE 0 END), 0) \
+             FROM requests WHERE started_at_ms >= ?1",
+            rusqlite::params![since_ms, qps_since],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -373,6 +400,8 @@ impl LogStore {
                     row.get(7)?,
                     row.get(8)?,
                     row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
                 ))
             },
         )?;
@@ -381,10 +410,13 @@ impl LogStore {
             ok: ok as u64,
             failover: failover as u64,
             avg_first_token_ms: avg,
+            avg_duration_ms: avg_duration,
+            qps: (total > 0).then_some(recent_requests as f64 * 1_000.0 / qps_window_ms as f64),
             output_tokens_per_sec: (generation_ms > 0)
                 .then_some(generated_tokens as f64 * 1000.0 / generation_ms as f64),
             input_tokens,
             output_tokens,
+            total_tokens: input_tokens + output_tokens,
             cache_read_tokens,
             cache_creation_tokens,
         })
@@ -681,9 +713,12 @@ mod tests {
         assert_eq!(stats.ok, 1);
         assert_eq!(stats.failover, 1);
         assert_eq!(stats.avg_first_token_ms, Some(100.0));
+        assert_eq!(stats.avg_duration_ms, Some(600.0));
+        assert_eq!(stats.qps, Some(0.0));
         assert_eq!(stats.output_tokens_per_sec, Some(100.0));
         assert_eq!(stats.input_tokens, 1_000);
         assert_eq!(stats.output_tokens, 50);
+        assert_eq!(stats.total_tokens, 1_050);
         assert_eq!(stats.cache_read_tokens, 400);
         assert_eq!(stats.cache_creation_tokens, 20);
     }
@@ -817,9 +852,26 @@ mod tests {
         assert_eq!(stats.ok, 0);
         assert_eq!(stats.failover, 0);
         assert_eq!(stats.avg_first_token_ms, None);
+        assert_eq!(stats.avg_duration_ms, None);
+        assert_eq!(stats.qps, None);
         assert_eq!(stats.output_tokens_per_sec, None);
         assert_eq!(stats.input_tokens, 0);
         assert_eq!(stats.output_tokens, 0);
+        assert_eq!(stats.total_tokens, 0);
+    }
+
+    #[test]
+    fn qps_counts_recent_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LogStore::open(&dir.path().join("logs.db")).unwrap();
+        let writer = store.writer();
+        let now = now_ms();
+        writer.request(&sample_request("r1", "m1", 200, now));
+        writer.request(&sample_request("r2", "m1", 200, now - 30_000));
+        writer.flush();
+        let stats = store.stats_since(now - 24 * 3600 * 1000).unwrap();
+        let qps = stats.qps.unwrap();
+        assert!(qps > 0.0 && qps < 0.1, "unexpected qps: {qps}");
     }
 
     #[test]

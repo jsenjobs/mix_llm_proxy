@@ -52,31 +52,59 @@ pub fn overview_page() -> impl IntoElement {
                             let _ = tick.get();
                             let since = mix_core::logstore::now_ms() - 24 * 3600 * 1000;
                             match gateway.logs.stats_since(since) {
-                                Ok(stats) => {
-                                    badge(format!("成功 {}", stats.ok), Tone::Good).into_element()
-                                }
+                                Ok(stats) => view()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(badge(format!("成功 {}", stats.ok), Tone::Good))
+                                    .child(badge(format!("转移 {}", stats.failover), Tone::Muted))
+                                    .into_element(),
                                 Err(_) => view().into_element(),
                             }
                         }
                     })),
                 ))
                 .child(stat_card(
-                    "故障转移",
+                    "24h Token",
                     {
                         let gateway = gateway.clone();
                         move || {
                             let _ = tick.get();
                             let since = mix_core::logstore::now_ms() - 24 * 3600 * 1000;
                             match gateway.logs.stats_since(since) {
-                                Ok(stats) => stats.failover.to_string(),
+                                Ok(stats) => crate::format::tokens(stats.total_tokens),
                                 Err(_) => "—".into(),
                             }
                         }
                     },
-                    None,
+                    Some(dynamic({
+                        let gateway = gateway.clone();
+                        move || {
+                            let _ = tick.get();
+                            let since = mix_core::logstore::now_ms() - 24 * 3600 * 1000;
+                            match gateway.logs.stats_since(since) {
+                                Ok(stats) => view()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(badge(
+                                        format!(
+                                            "↑{} ↓{}",
+                                            crate::format::tokens(stats.input_tokens),
+                                            crate::format::tokens(stats.output_tokens)
+                                        ),
+                                        Tone::Muted,
+                                    ))
+                                    .child(badge(
+                                        format!("QPS {}", crate::format::qps(stats.qps)),
+                                        Tone::Muted,
+                                    ))
+                                    .into_element(),
+                                Err(_) => view().into_element(),
+                            }
+                        }
+                    })),
                 ))
                 .child(stat_card(
-                    "平均首字",
+                    "平均耗时",
                     {
                         let gateway = gateway.clone();
                         move || {
@@ -84,14 +112,34 @@ pub fn overview_page() -> impl IntoElement {
                             let since = mix_core::logstore::now_ms() - 24 * 3600 * 1000;
                             match gateway.logs.stats_since(since) {
                                 Ok(stats) => stats
-                                    .avg_first_token_ms
-                                    .map(|ms| format!("{ms:.0} ms"))
+                                    .avg_duration_ms
+                                    .map(|ms| crate::format::duration(ms as i64))
                                     .unwrap_or_else(|| "—".into()),
                                 Err(_) => "—".into(),
                             }
                         }
                     },
-                    None,
+                    Some(dynamic({
+                        let gateway = gateway.clone();
+                        move || {
+                            let _ = tick.get();
+                            let since = mix_core::logstore::now_ms() - 24 * 3600 * 1000;
+                            match gateway.logs.stats_since(since) {
+                                Ok(stats) => badge(
+                                    format!(
+                                        "首字 {}",
+                                        stats
+                                            .avg_first_token_ms
+                                            .map(|ms| crate::format::duration(ms as i64))
+                                            .unwrap_or_else(|| "—".into())
+                                    ),
+                                    Tone::Muted,
+                                )
+                                .into_element(),
+                                Err(_) => view().into_element(),
+                            }
+                        }
+                    })),
                 )),
         )
         .child(

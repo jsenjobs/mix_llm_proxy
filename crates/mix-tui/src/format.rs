@@ -37,8 +37,10 @@ pub fn optional_duration(ms: Option<i64>) -> String {
 
 pub fn tokens(value: i64) -> String {
     let absolute = value.unsigned_abs();
-    if absolute >= 1_000_000 {
-        format!("{:.1}m", value as f64 / 1_000_000.0)
+    if absolute >= 1_000_000_000 {
+        format!("{:.1}B", value as f64 / 1_000_000_000.0)
+    } else if absolute >= 1_000_000 {
+        format!("{:.1}M", value as f64 / 1_000_000.0)
     } else if absolute >= 1_000 {
         format!("{:.1}k", value as f64 / 1_000.0)
     } else {
@@ -53,7 +55,14 @@ pub fn optional_tokens(value: Option<i64>) -> String {
 pub fn rate(value: Option<f64>) -> String {
     value
         .filter(|value| value.is_finite())
-        .map(|value| format!("{value:.1}tok/s"))
+        .map(|value| format!("{value:.1}tps"))
+        .unwrap_or_else(|| "—".into())
+}
+
+pub fn qps(value: Option<f64>) -> String {
+    value
+        .filter(|value| value.is_finite())
+        .map(|value| format!("{value:.2}"))
         .unwrap_or_else(|| "—".into())
 }
 
@@ -66,7 +75,11 @@ mod tests {
         assert_eq!(duration(850), "850ms");
         assert_eq!(duration(1_250), "1.2s");
         assert_eq!(tokens(9_876), "9.9k");
-        assert_eq!(rate(Some(42.25)), "42.2tok/s");
+        assert_eq!(tokens(12_300_000), "12.3M");
+        assert_eq!(tokens(2_500_000_000), "2.5B");
+        assert_eq!(rate(Some(42.25)), "42.2tps");
         assert_eq!(rate(None), "—");
+        assert_eq!(qps(Some(0.0167)), "0.02");
+        assert_eq!(qps(None), "—");
     }
 }
