@@ -255,6 +255,7 @@ fn squashed_contains(contents: &str, expected: &str) -> bool {
 fn draw_until(view: &mut AppView, terminal: &mut Terminal<TestBackend>, expected: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        terminal.clear().unwrap();
         terminal
             .draw(|frame| view.render(frame, frame.area()))
             .unwrap();
@@ -277,6 +278,7 @@ fn draw_until(view: &mut AppView, terminal: &mut Terminal<TestBackend>, expected
 fn wait_until(view: &mut AppView, terminal: &mut Terminal<TestBackend>, expected: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        terminal.clear().unwrap();
         terminal
             .draw(|frame| view.render(frame, frame.area()))
             .unwrap();
@@ -298,6 +300,7 @@ fn wait_until(view: &mut AppView, terminal: &mut Terminal<TestBackend>, expected
 fn wait_gone(view: &mut AppView, terminal: &mut Terminal<TestBackend>, gone: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        terminal.clear().unwrap();
         terminal
             .draw(|frame| view.render(frame, frame.area()))
             .unwrap();
@@ -496,6 +499,7 @@ fn provider_edit_writes_back_to_the_draft() {
     // The modal closed (its title disappears); the detail panel stays.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        terminal.clear().unwrap();
         terminal
             .draw(|frame| view.render(frame, frame.area()))
             .unwrap();
@@ -1201,6 +1205,7 @@ fn editor_enter_commits_the_edit() {
 
 fn settle(view: &mut AppView, terminal: &mut Terminal<TestBackend>) {
     for _ in 0..6 {
+        terminal.clear().unwrap();
         terminal
             .draw(|frame| view.render(frame, frame.area()))
             .unwrap();
@@ -1220,6 +1225,7 @@ fn click(view: &mut AppView, terminal: &mut Terminal<TestBackend>, column: u16, 
         view.handle(nsh_platform_tui::Input::Mouse(mouse));
     }
     for _ in 0..5 {
+        terminal.clear().unwrap();
         terminal
             .draw(|frame| view.render(frame, frame.area()))
             .unwrap();
@@ -1371,6 +1377,7 @@ fn mouse_click_switches_tabs() {
 fn open_page(view: &mut AppView, terminal: &mut Terminal<TestBackend>, times: usize) {
     for _ in 0..times {
         press(view, "down");
+        terminal.clear().unwrap();
         terminal
             .draw(|frame| view.render(frame, frame.area()))
             .unwrap();
@@ -1389,6 +1396,7 @@ fn settings_rows_can_be_selected_and_edited() {
     // Wide glyphs leave debris in the following Cell, so match on ASCII.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        terminal.clear().unwrap();
         terminal
             .draw(|frame| view.render(frame, frame.area()))
             .unwrap();
@@ -1403,6 +1411,7 @@ fn settings_rows_can_be_selected_and_edited() {
     // Move to "日志保留天数" with End, then Enter opens its modal form.
     press(&mut view, "end");
     for _ in 0..5 {
+        terminal.clear().unwrap();
         terminal
             .draw(|frame| view.render(frame, frame.area()))
             .unwrap();
@@ -1415,12 +1424,14 @@ fn settings_rows_can_be_selected_and_edited() {
     // Type a new value, commit, and check the draft took it.
     for _ in 0..3 {
         press(&mut view, "backspace");
+        terminal.clear().unwrap();
         terminal
             .draw(|frame| view.render(frame, frame.area()))
             .unwrap();
     }
     press(&mut view, "7");
     for _ in 0..5 {
+        terminal.clear().unwrap();
         terminal
             .draw(|frame| view.render(frame, frame.area()))
             .unwrap();
@@ -1429,6 +1440,7 @@ fn settings_rows_can_be_selected_and_edited() {
     press(&mut view, "ctrl+s");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        terminal.clear().unwrap();
         terminal
             .draw(|frame| view.render(frame, frame.area()))
             .unwrap();
@@ -1491,6 +1503,7 @@ fn help_overlay_lists_bindings() {
     press(&mut view, "escape");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        terminal.clear().unwrap();
         terminal
             .draw(|frame| view.render(frame, frame.area()))
             .unwrap();
@@ -1698,6 +1711,7 @@ fn log_enter_opens_the_detail_modal() {
     press(&mut view, "escape");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        terminal.clear().unwrap();
         terminal
             .draw(|frame| view.render(frame, frame.area()))
             .unwrap();
@@ -2003,6 +2017,8 @@ fn terminal_native_capabilities(
 
 fn is_adaptive_foreground(color: ratatui_core::style::Color) -> bool {
     use ratatui_core::style::Color;
+    // nsh 0.9 paints the focus accent in its brand indigo on true-color
+    // terminals instead of ANSI blue (palette::BRAND_ACCENT).
     matches!(
         color,
         Color::Reset
@@ -2012,6 +2028,8 @@ fn is_adaptive_foreground(color: ratatui_core::style::Color) -> bool {
             | Color::Blue
             | Color::Magenta
             | Color::Cyan
+            | Color::Rgb(0x8f, 0x9b, 0xff)
+            | Color::Rgb(0x4f, 0x46, 0xe5)
     )
 }
 
@@ -2310,6 +2328,7 @@ fn mapped_model_targets_show_circuit_dots_for_each_state() {
     press(&mut view, "right");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        terminal.clear().unwrap();
         terminal
             .draw(|frame| view.render(frame, frame.area()))
             .unwrap();

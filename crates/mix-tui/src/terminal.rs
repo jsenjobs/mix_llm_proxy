@@ -304,6 +304,7 @@ fn modifiers_of(mods: crossterm::event::KeyModifiers) -> nsh_platform_tui::Modif
         alt: mods.contains(KeyModifiers::ALT),
         shift: mods.contains(KeyModifiers::SHIFT),
         cmd: mods.contains(KeyModifiers::SUPER),
+        alt_graph: false,
     }
 }
 
