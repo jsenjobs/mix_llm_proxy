@@ -175,6 +175,32 @@ fn classify_gemini(data: &str) -> SseClass {
     }
 }
 
+/// True when this SSE event cleanly terminates the protocol's stream.
+pub fn is_terminal(protocol: Protocol, event: Option<&str>, data: &str) -> bool {
+    match protocol {
+        Protocol::Messages => event == Some("message_stop"),
+        Protocol::Responses => matches!(event, Some("response.completed" | "response.incomplete")),
+        Protocol::Chat => {
+            if data.trim() == "[DONE]" {
+                return true;
+            }
+            parse(data)
+                .get("choices")
+                .and_then(|choices| choices.get(0))
+                .and_then(|choice| choice.get("finish_reason"))
+                .is_some_and(|reason| !reason.is_null())
+        }
+        Protocol::Gemini => parse(data)
+            .get("candidates")
+            .and_then(Value::as_array)
+            .is_some_and(|candidates| {
+                candidates
+                    .iter()
+                    .any(|candidate| candidate.get("finishReason").is_some_and(|v| !v.is_null()))
+            }),
+    }
+}
+
 fn parse(data: &str) -> Value {
     serde_json::from_str(data).unwrap_or(Value::Null)
 }

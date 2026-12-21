@@ -45,7 +45,9 @@ pub enum CircuitView {
     /// Never requested (since the gateway started), so there is no state yet.
     Unknown,
     Closed,
-    Open { until: Instant },
+    Open {
+        until: Instant,
+    },
     /// Cooldown ended; the next request is let through as a probe.
     HalfOpen,
 }
@@ -145,6 +147,14 @@ impl Circuits {
 
     pub fn record_failure(&mut self, key: &TargetKey, now: Instant, error: Option<String>) {
         self.record_failure_with_retry(key, now, error, None);
+    }
+
+    /// Release a half-open probe slot without recording an outcome (used when
+    /// the client disconnects before the upstream stream finishes).
+    pub fn release_probe(&mut self, key: &TargetKey) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.probing = false;
+        }
     }
 
     /// Record a failed attempt. `retry_after` (from an upstream header) and
@@ -337,7 +347,10 @@ mod tests {
             CircuitView::Open { until } => until.duration_since(now),
             other => panic!("expected open, got {other:?}"),
         };
-        assert_eq!(until(&circuits, start + Duration::from_secs(5)), Duration::from_secs(58));
+        assert_eq!(
+            until(&circuits, start + Duration::from_secs(5)),
+            Duration::from_secs(58)
+        );
         // Probe fails at t=70 -> second open is 120s (t=190).
         let t = start + Duration::from_secs(70);
         assert_eq!(circuits.state(&key, t), CircuitView::HalfOpen);
@@ -375,8 +388,14 @@ mod tests {
             circuits.record_failure(&a, start + Duration::from_secs(i), Some("boom".into()));
         }
         assert!(circuits.state(&a, start + Duration::from_secs(5)).is_open());
-        assert_eq!(circuits.state(&b, start + Duration::from_secs(5)), CircuitView::Unknown);
+        assert_eq!(
+            circuits.state(&b, start + Duration::from_secs(5)),
+            CircuitView::Unknown
+        );
         circuits.record_success(&b, start + Duration::from_secs(5));
-        assert_eq!(circuits.state(&b, start + Duration::from_secs(5)), CircuitView::Closed);
+        assert_eq!(
+            circuits.state(&b, start + Duration::from_secs(5)),
+            CircuitView::Closed
+        );
     }
 }

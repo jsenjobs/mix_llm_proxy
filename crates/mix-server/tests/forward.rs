@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use common::{Reply, start};
+use mix_core::circuit::Circuits;
 use mix_core::config::{
     AgentConfig, Config, FailoverConfig, HarnessConfigs, HarnessStatus, MappedModel, Provider,
     Target,
 };
 use mix_core::logstore::{LogFilter, LogStore};
-use mix_core::circuit::Circuits;
 use mix_server::{AppState, ServerHandle};
 use serde_json::{Value, json};
 
@@ -450,7 +450,10 @@ async fn does_not_fail_over_on_400() {
     assert_eq!(row.error_message.as_deref(), Some("400: bad request"));
     let attempts = harness.logs.attempts(&row.request_id).unwrap();
     assert_eq!(attempts[0].outcome, "http_status");
-    assert_eq!(attempts[0].error_message.as_deref(), Some("400: bad request"));
+    assert_eq!(
+        attempts[0].error_message.as_deref(),
+        Some("400: bad request")
+    );
 }
 
 #[tokio::test]
@@ -608,6 +611,7 @@ async fn stream_failure_before_first_content_fails_over() {
         chunks: vec![
             "event: message_start\ndata: {}\n\n".into(),
             "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"second\"}}\n\n".into(),
+            "event: message_stop\ndata: {}\n\n".into(),
         ],
     }])
     .await;
@@ -670,6 +674,7 @@ async fn first_byte_timeout_fails_over() {
     let fast = start(vec![Reply::Sse {
         chunks: vec![
             "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n".into(),
+            "event: message_stop\ndata: {}\n\n".into(),
         ],
     }])
     .await;
@@ -889,15 +894,16 @@ async fn failed_target_can_store_detailed_request_and_response() {
 async fn circuit_opens_per_mapped_model_and_provider_model() {
     // p1 fails five times: the 4th opens the circuit after the request, the
     // 5th is already skipped (threshold 4).
-    let p1 = start((0..5)
-        .map(|_| Reply::Json {
-            status: 500,
-            body: json!({"error": {"message": "p1 is down"}}),
-        })
-        .collect())
+    let p1 = start(
+        (0..5)
+            .map(|_| Reply::Json {
+                status: 500,
+                body: json!({"error": {"message": "p1 is down"}}),
+            })
+            .collect(),
+    )
     .await;
-    let p2 = start(vec![])
-    .await;
+    let p2 = start(vec![]).await;
     let harness = harness(config_for(&[("p1", &p1.url), ("p2", &p2.url)], |cfg| {
         // A second mapped model routes to the same provider model on p2.
         let mut other = MappedModel::default();
@@ -936,12 +942,12 @@ async fn circuit_opens_per_mapped_model_and_provider_model() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(*p1.hits.lock().unwrap(), 4, "open target must be skipped");
-    let rows = harness
-        .logs
-        .recent(10, &LogFilter::default())
-        .unwrap();
+    let rows = harness.logs.recent(10, &LogFilter::default()).unwrap();
     let latest = rows.first().unwrap();
-    assert_eq!(latest.attempts, 1, "skipped targets are not upstream attempts");
+    assert_eq!(
+        latest.attempts, 1,
+        "skipped targets are not upstream attempts"
+    );
     assert!(!latest.failover, "no real failover happened");
     let attempts = harness.logs.attempts(&latest.request_id).unwrap();
     assert_eq!(attempts[0].outcome, "circuit_open");
@@ -950,13 +956,12 @@ async fn circuit_opens_per_mapped_model_and_provider_model() {
     assert!(attempts[0].error_message.is_none());
 
     // m2's target on p2 is its own circuit, untouched by m's failures.
-    let (status, _, _) =
-        harness
-            .post(
-                "/claude/default/v1/messages",
-                json!({"model": "m2", "messages": []}),
-            )
-            .await;
+    let (status, _, _) = harness
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "m2", "messages": []}),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK);
     let circuits = harness.circuits.lock().unwrap();
     let now = std::time::Instant::now();
@@ -997,8 +1002,17 @@ async fn body_decode_error_fails_over_and_captures_partial_response() {
     let attempts = harness.logs.attempts(&row.request_id).unwrap();
     assert_eq!(attempts[0].outcome, "transport");
     let message = attempts[0].error_message.as_deref().unwrap();
-    assert!(message.contains("error decoding response body"), "{message}");
-    assert!(attempts[0].request_body.as_deref().unwrap().contains("p1-remote"));
+    assert!(
+        message.contains("error decoding response body"),
+        "{message}"
+    );
+    assert!(
+        attempts[0]
+            .request_body
+            .as_deref()
+            .unwrap()
+            .contains("p1-remote")
+    );
     assert!(
         attempts[0]
             .response_body
@@ -1034,6 +1048,22 @@ async fn post_commit_stream_error_updates_attempt_and_captures_io() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("hello"));
+    // A broken committed stream closes with a protocol error event instead
+    // of resetting the client connection.
+    assert!(body.contains("event: error"), "{body}");
+    assert!(body.contains("error decoding response body"), "{body}");
+    // The pump records the post-commit failure in the circuit breaker.
+    let circuit_error = harness
+        .circuits
+        .lock()
+        .unwrap()
+        .last_error(&mix_core::circuit::TargetKey::new("m", "p1", "p1-remote"));
+    assert!(
+        circuit_error
+            .as_deref()
+            .is_some_and(|error| error.contains("error decoding response body")),
+        "{circuit_error:?}"
+    );
     // The pump writes the request row after the stream ends; wait for it.
     let row = {
         let mut found = None;
@@ -1047,13 +1077,22 @@ async fn post_commit_stream_error_updates_attempt_and_captures_io() {
         found.expect("request row after broken stream")
     };
     let message = row.error_message.as_deref().unwrap();
-    assert!(message.contains("error decoding response body"), "{message}");
+    assert!(
+        message.contains("error decoding response body"),
+        "{message}"
+    );
     assert_eq!(row.attempts, 1);
     assert!(!row.failover);
     let attempts = harness.logs.attempts(&row.request_id).unwrap();
     assert_eq!(attempts[0].outcome, "transport");
     assert_eq!(attempts[0].status_code, Some(200));
-    assert!(attempts[0].request_body.as_deref().unwrap().contains("p1-remote"));
+    assert!(
+        attempts[0]
+            .request_body
+            .as_deref()
+            .unwrap()
+            .contains("p1-remote")
+    );
     assert!(
         attempts[0]
             .response_body
@@ -1064,4 +1103,148 @@ async fn post_commit_stream_error_updates_attempt_and_captures_io() {
     let stats = harness.logs.stats_since(0).unwrap();
     assert_eq!(stats.total, 1);
     assert_eq!(stats.ok, 0);
+}
+
+#[tokio::test]
+async fn provider_custom_headers_override_outbound_headers() {
+    let p1 = start(vec![Reply::Json {
+        status: 200,
+        body: json!({"ok": true}),
+    }])
+    .await;
+    let harness = harness(config_for(&[("p1", &p1.url)], |cfg| {
+        let headers = &mut cfg.providers.get_mut("p1").unwrap().headers;
+        headers.insert("x-api-key".into(), "custom-key".into());
+        headers.insert("x-extra".into(), "extra-value".into());
+        headers.insert("anthropic-beta".into(), "provider-beta".into());
+        headers.insert("user-agent".into(), "custom-agent".into());
+    }))
+    .await;
+    let (status, _, _) = harness
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "m", "messages": []}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let recorded = p1.recordings.lock().unwrap()[0].clone();
+    assert_eq!(recorded.header("x-api-key"), Some("custom-key"));
+    assert_eq!(recorded.header("x-extra"), Some("extra-value"));
+    assert_eq!(recorded.header("anthropic-beta"), Some("provider-beta"));
+    assert_eq!(recorded.header("user-agent"), Some("custom-agent"));
+}
+
+#[tokio::test]
+async fn silent_stream_sends_keepalive_ping() {
+    let p1 = start(vec![Reply::SsePaced {
+        delay: std::time::Duration::from_millis(450),
+        chunks: vec![
+            "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n"
+                .into(),
+            "event: message_stop\ndata: {}\n\n".into(),
+        ],
+    }])
+    .await;
+    let harness = harness(config_for(&[("p1", &p1.url)], |cfg| {
+        cfg.server.stream_idle_timeout_ms = 600;
+    }))
+    .await;
+    let (status, body, _) = harness
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "m", "stream": true, "messages": []}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("hello"), "{body}");
+    assert!(body.contains("event: ping"), "missing keepalive: {body}");
+    assert!(body.contains("message_stop"), "{body}");
+}
+
+#[tokio::test]
+async fn stream_idle_timeout_closes_with_error_event_and_counts_failure() {
+    let p1 = start(vec![Reply::SsePaced {
+        delay: std::time::Duration::from_millis(600),
+        chunks: vec![
+            "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n"
+                .into(),
+            "event: message_stop\ndata: {}\n\n".into(),
+        ],
+    }])
+    .await;
+    let harness = harness(config_for(&[("p1", &p1.url)], |cfg| {
+        cfg.server.stream_idle_timeout_ms = 200;
+        cfg.server.stream_first_byte_timeout_ms = 5_000;
+    }))
+    .await;
+    let (status, body, _) = harness
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "m", "stream": true, "messages": []}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("hello"), "{body}");
+    assert!(body.contains("event: ping"), "{body}");
+    assert!(body.contains("event: error"), "{body}");
+    assert!(body.contains("stream idle timeout"), "{body}");
+    let row = {
+        let mut found = None;
+        for _ in 0..100 {
+            if let Some(row) = harness.rows().into_iter().next() {
+                found = Some(row);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        found.expect("request row after idle timeout")
+    };
+    assert_eq!(
+        row.error_message.as_deref(),
+        Some("stream idle timeout"),
+        "{:?}",
+        row.error_message
+    );
+    let attempts = harness.logs.attempts(&row.request_id).unwrap();
+    assert_eq!(attempts[0].outcome, "timeout");
+    let circuit_error = harness
+        .circuits
+        .lock()
+        .unwrap()
+        .last_error(&mix_core::circuit::TargetKey::new("m", "p1", "p1-remote"));
+    assert_eq!(circuit_error.as_deref(), Some("stream idle timeout"));
+}
+
+#[tokio::test]
+async fn truncated_stream_without_terminal_event_is_recorded_as_failure() {
+    let p1 = start(vec![Reply::Sse {
+        chunks: vec![
+            "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n"
+                .into(),
+        ],
+    }])
+    .await;
+    let harness = harness(config_for(&[("p1", &p1.url)], |_| {})).await;
+    let (status, body, _) = harness
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "m", "stream": true, "messages": []}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("partial"), "{body}");
+    assert!(body.contains("event: error"), "{body}");
+    let row = {
+        let mut found = None;
+        for _ in 0..100 {
+            if let Some(row) = harness.rows().into_iter().next() {
+                found = Some(row);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        found.expect("request row after truncated stream")
+    };
+    let attempts = harness.logs.attempts(&row.request_id).unwrap();
+    assert_eq!(attempts[0].outcome, "truncated");
 }

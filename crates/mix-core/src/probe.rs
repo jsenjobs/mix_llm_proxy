@@ -128,6 +128,7 @@ pub async fn probe_usage(p: &Provider, client: &reqwest::Client) -> Option<Usage
         for (name, value) in auth_headers(p, Protocol::Chat) {
             request = request.header(name, value);
         }
+        request = apply_custom_headers(request, p);
         let Ok(response) = request.send().await else {
             continue;
         };
@@ -152,15 +153,13 @@ async fn probe_opencode_go_usage(
     if !base.contains("opencode.ai/zen/go") && !base.contains("opencode.ai/inference/go") {
         return None;
     }
-    let response = client
+    let request = client
         .get("https://opencode.ai/zen/go/v1/usage")
         .timeout(PROBE_TIMEOUT)
         .header("authorization", format!("Bearer {}", p.api_key))
         .header("accept", "application/json")
-        .header("user-agent", user_agent())
-        .send()
-        .await
-        .ok()?;
+        .header("user-agent", user_agent());
+    let response = apply_custom_headers(request, p).send().await.ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -206,6 +205,7 @@ async fn probe_command_code_usage(
     }
     const ROOT: &str = "https://api.commandcode.ai";
     let whoami = command_code_get(
+        p,
         client,
         ROOT,
         "/alpha/whoami",
@@ -220,6 +220,7 @@ async fn probe_command_code_usage(
         .and_then(|id| id.as_str());
     let org_params: Vec<(&str, &str)> = org.map(|org| vec![("orgId", org)]).unwrap_or_default();
     let credits = command_code_get(
+        p,
         client,
         ROOT,
         "/alpha/billing/credits",
@@ -229,6 +230,7 @@ async fn probe_command_code_usage(
     .await
     .ok()?;
     let subscription = command_code_get(
+        p,
         client,
         ROOT,
         "/alpha/billing/subscriptions",
@@ -249,6 +251,7 @@ async fn probe_command_code_usage(
         summary_params.push(("orgId", org));
     }
     let summary = command_code_get(
+        p,
         client,
         ROOT,
         "/alpha/usage/summary",
@@ -324,19 +327,21 @@ fn parse_command_code_usage(
 }
 
 async fn command_code_get(
+    p: &Provider,
     client: &reqwest::Client,
     root: &str,
     path: &str,
     params: &[(&str, &str)],
     api_key: &str,
 ) -> Result<serde_json::Value, reqwest::Error> {
-    client
+    let request = client
         .get(format!("{root}{path}"))
         .query(params)
         .timeout(PROBE_TIMEOUT)
         .header("authorization", format!("Bearer {api_key}"))
         .header("accept", "application/json")
-        .header("user-agent", user_agent())
+        .header("user-agent", user_agent());
+    apply_custom_headers(request, p)
         .send()
         .await?
         .error_for_status()?
@@ -357,15 +362,13 @@ async fn probe_r4_usage(p: &Provider, client: &reqwest::Client, base: &str) -> O
     } else {
         format!("{base}/v1")
     };
-    let response = client
+    let request = client
         .get(format!("{root}/cli/usage"))
         .timeout(PROBE_TIMEOUT)
         .header("authorization", format!("Bearer {}", p.api_key))
         .header("accept", "application/json")
-        .header("user-agent", user_agent())
-        .send()
-        .await
-        .ok()?;
+        .header("user-agent", user_agent());
+    let response = apply_custom_headers(request, p).send().await.ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -581,6 +584,26 @@ pub fn provider_base(p: &Provider, protocol: Protocol) -> &str {
         .trim_end_matches('/')
 }
 
+/// Apply a provider's custom headers last, overriding any earlier value.
+fn apply_custom_headers(request: reqwest::RequestBuilder, p: &Provider) -> reqwest::RequestBuilder {
+    let mut overrides = reqwest::header::HeaderMap::new();
+    for (name, value) in &p.headers {
+        if let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(value),
+        ) {
+            overrides.insert(name, value);
+        }
+    }
+    if overrides.is_empty() {
+        request
+    } else {
+        // `headers()` merges with replacement semantics, unlike `header()`
+        // which appends a second value for an existing name.
+        request.headers(overrides)
+    }
+}
+
 /// Credential headers for `protocol`, honouring a provider override.
 pub fn auth_headers(p: &Provider, protocol: Protocol) -> Vec<(&'static str, String)> {
     if let Some(header) = &p.auth_header {
@@ -659,6 +682,7 @@ async fn probe_protocol(p: &Provider, client: &reqwest::Client, protocol: Protoc
     for (name, value) in auth_headers(p, protocol) {
         request = request.header(name, value);
     }
+    request = apply_custom_headers(request, p);
     match request.send().await {
         Ok(response) => response.status() != reqwest::StatusCode::NOT_FOUND,
         Err(_) => true,
@@ -681,6 +705,7 @@ async fn fetch_models(
     for (name, value) in auth_headers(p, Protocol::Gemini) {
         request = request.header(name, value);
     }
+    request = apply_custom_headers(request, p);
     let response = request.send().await.map_err(|e| e.to_string())?;
     if !response.status().is_success() {
         return Err(format!("models endpoint returned {}", response.status()));

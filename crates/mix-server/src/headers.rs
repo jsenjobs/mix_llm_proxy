@@ -57,6 +57,16 @@ pub fn outbound_headers(
             out.insert(HeaderName::from_static(name), value);
         }
     }
+    // Provider-specific overrides are applied last so they replace any header
+    // already derived from the inbound request or auth style.
+    for (name, value) in &provider.headers {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            out.insert(name, value);
+        }
+    }
     out
 }
 
@@ -92,5 +102,31 @@ mod tests {
                 .unwrap()
                 .starts_with("codex/1.0 mix-llm-proxy/")
         );
+    }
+
+    #[test]
+    fn custom_provider_headers_override_forwarded_and_auth_headers() {
+        let mut inbound = HeaderMap::new();
+        inbound.insert("x-opencode-session", "s1".parse().unwrap());
+        inbound.insert("user-agent", "codex/1.0".parse().unwrap());
+        let mut provider = Provider {
+            api_key: "sk-up".into(),
+            ..Provider::default()
+        };
+        provider
+            .headers
+            .insert("x-api-key".into(), "override-key".into());
+        provider.headers.insert("X-Custom".into(), "custom".into());
+        provider
+            .headers
+            .insert("user-agent".into(), "custom-ua".into());
+        provider
+            .headers
+            .insert("x-opencode-session".into(), "override".into());
+        let out = outbound_headers(&provider, Protocol::Messages, &inbound, "identity");
+        assert_eq!(out.get("x-api-key").unwrap(), "override-key");
+        assert_eq!(out.get("x-custom").unwrap(), "custom");
+        assert_eq!(out.get("user-agent").unwrap(), "custom-ua");
+        assert_eq!(out.get("x-opencode-session").unwrap(), "override");
     }
 }

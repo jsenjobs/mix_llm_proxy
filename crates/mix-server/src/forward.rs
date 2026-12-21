@@ -361,11 +361,6 @@ pub async fn execute(
                     first_token_ms,
                     request_body: None,
                 };
-                state
-                    .circuits
-                    .lock()
-                    .unwrap()
-                    .record_success(&circuit_key, Instant::now());
                 attempts.push(AttemptLog {
                     attempt: attempt_number,
                     provider: target.provider.clone(),
@@ -396,6 +391,8 @@ pub async fn execute(
                     commit_info,
                     protocol,
                     config.server.stream_idle_timeout_ms,
+                    state.circuits.clone(),
+                    circuit_key.clone(),
                 );
                 return Ok(FinalResponse {
                     status: commit_status,
@@ -1090,11 +1087,7 @@ async fn read_body_to_end(
     loop {
         match tokio::time::timeout(idle, response.chunk()).await {
             Err(_) => {
-                return Err((
-                    "body idle timeout".into(),
-                    true,
-                    Bytes::from(collected),
-                ));
+                return Err(("body idle timeout".into(), true, Bytes::from(collected)));
             }
             Ok(Err(error)) => {
                 return Err((
@@ -1158,6 +1151,8 @@ fn spawn_stream_pump(
     mut info: CommitInfo,
     protocol: Protocol,
     idle_timeout_ms: u64,
+    circuits: Arc<Mutex<Circuits>>,
+    circuit_key: TargetKey,
 ) -> tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>> {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
     tokio::spawn(async move {
@@ -1169,16 +1164,22 @@ fn spawn_stream_pump(
         } = commit;
         let mut usage = Usage::default();
         let mut failure: Option<(&'static str, String)> = None;
+        let mut synthetic_error = false;
         // Raw SSE bytes delivered so far; only stored if this stream fails
         // after the commit point and the target has log_io_on_failure.
         let mut response_capture: Vec<u8> = Vec::new();
-        for event in buffered {
-            if let Ok(json) = serde_json::from_str::<Value>(&event.data)
-                && let Some(event_usage) = sse::extract_usage(protocol, &json)
-            {
-                usage.merge(event_usage);
-            }
-            let bytes = render_event(&event);
+        let mut terminal_seen = false;
+        let mut upstream_error: Option<String> = None;
+        let mut splitter = SseSplitter::new();
+        for event in &buffered {
+            observe_sse_event(
+                protocol,
+                event,
+                &mut usage,
+                &mut terminal_seen,
+                &mut upstream_error,
+            );
+            let bytes = render_event(event);
             append_capture(&mut response_capture, &bytes);
             if tx.send(Ok(bytes)).await.is_err() {
                 failure = Some(("cancelled", "client disconnected".into()));
@@ -1190,36 +1191,72 @@ fn spawn_stream_pump(
             if tx.send(Ok(trailing.clone())).await.is_err() {
                 failure = Some(("cancelled", "client disconnected".into()));
             }
+            // The commit chunk can contain events after the first content
+            // event (for example `[DONE]`); parse them for usage/termination.
+            for event in splitter.push(&trailing) {
+                observe_sse_event(
+                    protocol,
+                    &event,
+                    &mut usage,
+                    &mut terminal_seen,
+                    &mut upstream_error,
+                );
+            }
         }
-        let mut splitter = SseSplitter::new();
-        let idle = Duration::from_millis(idle_timeout_ms);
+        if failure.is_none()
+            && let Some(message) = upstream_error.take()
+        {
+            failure = Some(("http_status", message));
+        }
+        let idle = Duration::from_millis(idle_timeout_ms.max(1));
+        // Emit protocol-safe keepalives while the upstream is silent (long
+        // reasoning phases), well inside the idle timeout, so clients with
+        // their own stream watchdogs don't abort a healthy stream.
+        let ping_interval = Duration::from_millis(10_000)
+            .min(idle / 2)
+            .max(Duration::from_millis(1));
+        let mut last_data = Instant::now();
+        let mut next_ping = last_data + ping_interval;
         while failure.is_none() {
-            let chunk = match tokio::time::timeout(idle, upstream.chunk()).await {
-                Err(_) => {
-                    let _ = tx
-                        .send(Err(std::io::Error::other("stream idle timeout")))
-                        .await;
-                    failure = Some(("timeout", "stream idle timeout".into()));
-                    break;
-                }
-                Ok(chunk) => chunk,
-            };
-            match chunk {
-                Ok(Some(chunk)) => {
+            let idle_at = last_data + idle;
+            let wake_at = next_ping.min(idle_at);
+            let deadline = tokio::time::Instant::from_std(wake_at);
+            match tokio::time::timeout_at(deadline, upstream.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    last_data = Instant::now();
+                    next_ping = last_data + ping_interval;
                     append_capture(&mut response_capture, &chunk);
                     for event in splitter.push(&chunk) {
-                        if let Ok(json) = serde_json::from_str::<Value>(&event.data)
-                            && let Some(event_usage) = sse::extract_usage(protocol, &json)
-                        {
-                            usage.merge(event_usage);
-                        }
+                        observe_sse_event(
+                            protocol,
+                            &event,
+                            &mut usage,
+                            &mut terminal_seen,
+                            &mut upstream_error,
+                        );
                     }
                     if tx.send(Ok(chunk)).await.is_err() {
                         failure = Some(("cancelled", "client disconnected".into()));
+                        break;
+                    }
+                    // The upstream error event was already forwarded in this
+                    // chunk; record the failure instead of a clean finish.
+                    if let Some(message) = upstream_error.take() {
+                        failure = Some(("http_status", message));
+                        break;
                     }
                 }
-                Ok(None) => break,
-                Err(error) => {
+                Ok(Ok(None)) => {
+                    if !terminal_seen {
+                        failure = Some((
+                            "truncated",
+                            "upstream stream ended before a terminal event".into(),
+                        ));
+                        synthetic_error = true;
+                    }
+                    break;
+                }
+                Ok(Err(error)) => {
                     failure = Some((
                         "transport",
                         format!(
@@ -1229,11 +1266,44 @@ fn spawn_stream_pump(
                             info.response_headers
                         ),
                     ));
+                    synthetic_error = true;
                     break;
+                }
+                Err(_) => {
+                    if Instant::now() >= idle_at {
+                        failure = Some(("timeout", "stream idle timeout".into()));
+                        synthetic_error = true;
+                        break;
+                    }
+                    if tx.send(Ok(keepalive_event(protocol))).await.is_err() {
+                        failure = Some(("cancelled", "client disconnected".into()));
+                        break;
+                    }
+                    next_ping = Instant::now() + ping_interval;
                 }
             }
         }
+        // End the SSE stream with a protocol-shaped error event instead of
+        // abruptly resetting the client connection after a broken upstream.
+        if synthetic_error && let Some((_, message)) = &failure {
+            let _ = tx.send(Ok(sse_error_event(protocol, message))).await;
+        }
         drop(tx);
+        // A committed stream still has to settle its circuit entry: clean
+        // completion counts as success, mid-stream failures count as failures.
+        match failure.as_ref().map(|(outcome, _)| *outcome) {
+            None => circuits
+                .lock()
+                .unwrap()
+                .record_success(&circuit_key, Instant::now()),
+            Some("cancelled") => circuits.lock().unwrap().release_probe(&circuit_key),
+            Some(_) => circuits.lock().unwrap().record_failure_with_retry(
+                &circuit_key,
+                Instant::now(),
+                failure.as_ref().map(|(_, message)| message.clone()),
+                None,
+            ),
+        }
         // An attempt that already committed can still end in a post-commit
         // stream error: reflect that on its attempt row and capture I/O.
         let error_message = failure.as_ref().map(|(_, message)| message.clone());
@@ -1265,6 +1335,74 @@ fn spawn_stream_pump(
         );
     });
     rx
+}
+
+fn observe_sse_event(
+    protocol: Protocol,
+    event: &SseEvent,
+    usage: &mut Usage,
+    terminal_seen: &mut bool,
+    upstream_error: &mut Option<String>,
+) {
+    match sse::classify(protocol, event.event.as_deref(), &event.data) {
+        SseClass::Error(message) => {
+            if upstream_error.is_none() {
+                *upstream_error = Some(message);
+            }
+        }
+        _ => {}
+    }
+    if sse::is_terminal(protocol, event.event.as_deref(), &event.data) {
+        *terminal_seen = true;
+    }
+    if let Ok(json) = serde_json::from_str::<Value>(&event.data)
+        && let Some(event_usage) = sse::extract_usage(protocol, &json)
+    {
+        usage.merge(event_usage);
+    }
+}
+
+/// Keepalive bytes while waiting on a silent upstream. Anthropic has a native
+/// ping event; SSE comments are ignored by every other protocol's parser.
+fn keepalive_event(protocol: Protocol) -> Bytes {
+    match protocol {
+        Protocol::Messages => Bytes::from_static(b"event: ping\ndata: {\"type\":\"ping\"}\n\n"),
+        _ => Bytes::from_static(b": keep-alive\n\n"),
+    }
+}
+
+/// Protocol-shaped terminal error event for a stream that failed after commit.
+fn sse_error_event(protocol: Protocol, message: &str) -> Bytes {
+    let text = match protocol {
+        Protocol::Messages => {
+            let json = serde_json::json!({
+                "type": "error",
+                "error": {"type": "api_error", "message": message}
+            });
+            format!("event: error\ndata: {json}\n\n")
+        }
+        Protocol::Responses => {
+            let json = serde_json::json!({
+                "type": "error",
+                "code": "server_error",
+                "message": message
+            });
+            format!("event: error\ndata: {json}\n\n")
+        }
+        Protocol::Chat => {
+            let json = serde_json::json!({
+                "error": {"type": "server_error", "code": "stream_error", "message": message}
+            });
+            format!("data: {json}\n\ndata: [DONE]\n\n")
+        }
+        Protocol::Gemini => {
+            let json = serde_json::json!({
+                "error": {"code": 500, "message": message, "status": "INTERNAL"}
+            });
+            format!("data: {json}\n\n")
+        }
+    };
+    Bytes::from(text)
 }
 
 fn render_event(event: &SseEvent) -> Bytes {

@@ -490,6 +490,7 @@ fn provider_edit_writes_back_to_the_draft() {
     let contents = squeeze(&draw_until(&mut view, &mut terminal, "APIKey"));
     assert!(contents.contains("BaseURL"));
     assert!(contents.contains("APIKey"));
+    assert!(has(&contents, "自定义Headers"), "{contents}");
     // Escape cancels without touching the draft.
     press(&mut view, "escape");
     // The modal closed (its title disappears); the detail panel stays.
@@ -2379,5 +2380,8 @@ fn log_detail_marks_circuit_skips_apart_from_errors() {
     let raw = draw_until(&mut view, &mut terminal, "熔断跳过");
     let contents = squeeze(&raw);
     assert!(has(&contents, "熔断跳过"), "{contents}");
-    assert!(contents.contains("未请求上游") || has(&contents, "未请求上游"), "{contents}");
+    assert!(
+        contents.contains("未请求上游") || has(&contents, "未请求上游"),
+        "{contents}"
+    );
 }

@@ -273,6 +273,21 @@ fn detail_panel(ui: Rc<Ui>) -> impl IntoElement {
                         .text_color(nsh_base::theme().foreground),
                 ))
                 .child(key_value(
+                    "自定义 Headers",
+                    text(if provider.headers.is_empty() {
+                        "未设置".to_string()
+                    } else {
+                        provider
+                            .headers
+                            .keys()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    })
+                    .text_size(px(12.0))
+                    .text_color(nsh_base::theme().muted_foreground),
+                ))
+                .child(key_value(
                     "供应商模型",
                     text(format!("{} 个（映射页下拉可选）", provider.models.len()))
                         .text_size(px(12.0))
@@ -306,7 +321,6 @@ fn detail_panel(ui: Rc<Ui>) -> impl IntoElement {
         .into_element()
     })
 }
-
 
 /// Show only the head and tail of a secret.
 fn mask_key(key: &str) -> String {

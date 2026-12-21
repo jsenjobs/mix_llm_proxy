@@ -4,11 +4,11 @@
 
 ## 特性
 
-- **供应商层**：一条供应商记录保存 base URL、API key、探测到的协议、模型清单与用量；保存或启动时自动探测并持久化模型能力。
+- **供应商层**：一条供应商记录保存 base URL、API key、探测到的协议、模型清单与用量；保存或启动时自动探测并持久化模型能力。每个供应商可配置一段 JSON 对象形式的自定义 Headers（如 `{"x-foo":"bar"}`），出站请求时按名称覆盖入站/鉴权头。
 - **映射模型层**：一个外部模型 id 对应一条有序供应商模型链；链路本身不携带协议，运行时按供应商模型的协议能力过滤，同协议目标按配置顺序故障转移。
 - **故障转移**：默认按状态码（408/429/500/502/503/504）与传输/首字节超时；401/403 可配；也可写 Rhai 脚本按响应内容判断。
 - **熔断**：按「映射模型 × 供应商模型」独立计数，连续失败或错误率超阈值 → 冷却 → 半开探测；冷却支持 `Retry-After` 且连续重开时指数退避（上限 30 分钟），全链冷却时直接返回归一化 503，不空打上游。
-- **流式**：首个内容事件前可转移；一旦提交只透传，错误以 SSE 事件收尾。
+- **流式**：首个内容事件前可转移；一旦提交只透传，长时间上游静默期间每 10 秒发送协议安全的保活事件（Anthropic 为 `event: ping`，其余为 SSE 注释），超过空闲超时以协议形状的 SSE error 收尾，不再硬断开连接；无终止事件的提前 EOF、传输中断和无空闲都会计入该目标熔断失败。
 - **Harness 层**：每个 Harness 可有多套命名配置。配置状态分为「关闭 / 仅提供 HTTP / 接管」；同一 Harness 最多一套接管配置。所有配置共用同一个监听端口，通过 `/{harness}/{配置名}/v1/...` 路径区分。
 - **日志**：SQLite（requests + attempts），TUI 实时查看、过滤和每次尝试；记录本地时间、Harness/配置、客户端、会话、流式/非流式、供应商与实际模型、状态、首字延迟、总耗时、输入/输出/缓存/推理 tokens，并按生成阶段计算 `tps`。
 - **TUI**：nsh（Native Shell）渲染在终端上；快捷键内置 `traditional`（方向键 + 字母）与 `vim`（`hjkl`）两套，可逐项覆盖。底部提示会同时显示相反方向（如 `j/k`、`↑/↓`），保存键跟随当前预设（两套预设均为 `s`，文本框内按 Enter 也可保存）。映射模型页中 Enter（或预设的进入键）进入下级故障转移链，外部模型自身用 `e` 编辑。推荐用 **Rex** 管理该常驻 TUI（见下文）。
@@ -89,6 +89,9 @@ listen = "127.0.0.1:15722"
 [providers.opendesign]
 base_url = "https://amr-link.open-design.ai/v1"
 api_key = "sk-..."
+# 可选：自定义出站请求头，按名称覆盖入站转发/鉴权头（TUI 中填 JSON 对象）
+[providers.opendesign.headers]
+x-foo = "bar"
 # 探测后自动写入，也会随 probe_cache 一起恢复
 protocols = ["messages", "responses", "chat"]
 [[providers.opendesign.models]]
@@ -266,9 +269,9 @@ TUI 的 Harness 页开启 opencode 接管会在 `~/.config/opencode/opencode.jso
 3. 状态码在 `[failover].status` 内 → 下一目标；401/403 视 `transfer_on_401_403`。
 4. 其它 4xx（请求本身的问题）默认原样返回，不转移；配置了 `response_script` 时脚本命中可触发转移（例如 `status == 400 && error_message.contains("...")`）。
 5. 非流式 200 但内容命中脚本 → 丢弃并换下一目标。
-6. 流式在首个内容事件之前出错 → 换下一目标；之后只透传。
+6. 流式在首个内容事件之前出错 → 换下一目标；之后只透传，但上游长时间静默时会向下游发保活事件，避免客户端看门狗误杀正常长思考；提交后失败以 SSE error 收尾并把该目标记为失败。
 7. 全链失败 → 503，body 列出每个供应商的最后错误。
-8. 错误日志记录完整错误链（外层文案 + `source()`）及上游响应头摘要；非流式响应体按 `stream_idle_timeout_ms` 检测空闲超时并保留已收到的部分内容；流式在提交点后中断也会把该次尝试标为失败（`transport` / `timeout` / `cancelled`），并在 `log_io_on_failure` 开启时保存请求与已收到的部分响应。
+8. 错误日志记录完整错误链（外层文案 + `source()`）及上游响应头摘要；非流式响应体按 `stream_idle_timeout_ms` 检测空闲超时并保留已收到的部分内容；流式在提交点后中断也会把该次尝试标为失败（`transport` / `timeout` / `truncated` / `cancelled`），并回写该目标的熔断状态，`log_io_on_failure` 开启时保存请求与已收到的部分响应。流式空闲超时默认 10 分钟（旧配置中的 120 秒默认值会一次性迁移到新默认值）。
 
 映射模型支持两层 Rhai 拦截：`request_script` 在请求发出前执行（`status == 0`、`body` 是出站请求 JSON），返回 `true` 跳过当前目标；`response_script` 在响应后执行，返回 `true` 触发故障转移。旧的 `failover_script` 会自动迁移为 `response_script`。
 

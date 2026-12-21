@@ -45,7 +45,9 @@ impl Default for ServerConfig {
             inbound_token: String::new(),
             connect_timeout_ms: 10_000,
             stream_first_byte_timeout_ms: 60_000,
-            stream_idle_timeout_ms: 120_000,
+            // Long reasoning models can stay silent for minutes between chunks;
+            // keepalive pings keep clients alive while this bounds dead upstreams.
+            stream_idle_timeout_ms: 600_000,
             non_stream_timeout_ms: 600_000,
             inject_stream_usage: true,
             log_retention_days: 30,
@@ -61,6 +63,9 @@ pub struct Provider {
     /// Per-protocol base URL overrides, keyed by `Protocol::key()`.
     pub base_url_overrides: BTreeMap<String, String>,
     pub auth_header: Option<String>,
+    /// Extra outbound request headers. Applied after forwarded/auth headers so
+    /// a configured entry overrides the same header on the upstream request.
+    pub headers: BTreeMap<String, String>,
     pub inject_stream_usage: Option<bool>,
     /// Endpoint families the provider itself accepted during probing.
     pub protocols: BTreeSet<Protocol>,
@@ -84,6 +89,52 @@ impl Provider {
         // working, while a probe narrows it to the protocols it advertised.
         supported.is_empty() || supported.contains(&protocol)
     }
+}
+
+/// Validate custom provider headers against HTTP header name/value rules.
+pub fn validate_headers(headers: &BTreeMap<String, String>) -> Result<(), String> {
+    for (name, value) in headers {
+        if name.trim() != name || name.is_empty() {
+            return Err(format!("invalid header name `{name}`"));
+        }
+        reqwest::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| format!("invalid header name `{name}`"))?;
+        reqwest::header::HeaderValue::from_str(value)
+            .map_err(|_| format!("invalid header value for `{name}`"))?;
+    }
+    Ok(())
+}
+
+/// Parse a JSON object of header name → value into the provider header map.
+/// Scalars are accepted for convenience; nested values are rejected.
+pub fn parse_headers_json(text: &str) -> Result<BTreeMap<String, String>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|error| format!("Headers 需要是合法 JSON: {error}"))?;
+    let serde_json::Value::Object(map) = value else {
+        return Err("Headers 需要是 JSON 对象，例如 {\"x-foo\":\"bar\"}".into());
+    };
+    let mut headers = BTreeMap::new();
+    for (name, value) in map {
+        let value = match value {
+            serde_json::Value::String(text) => text,
+            serde_json::Value::Number(number) => number.to_string(),
+            serde_json::Value::Bool(flag) => flag.to_string(),
+            _ => {
+                return Err(format!("Header `{name}` 的值必须是字符串、数字或布尔值"));
+            }
+        };
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return Err("Header 名称不能为空".into());
+        }
+        headers.insert(name, value);
+    }
+    validate_headers(&headers)?;
+    Ok(headers)
 }
 
 /// One model advertised by a provider. Protocol support belongs to this
@@ -495,8 +546,16 @@ impl Config {
             )
             .optional()?;
         let mut config = match text {
-            Some(text) => toml::from_str(&text)?,
-            None => Config::default(),
+            Some(text) => {
+                let mut config: Config = toml::from_str(&text)?;
+                migrate_stream_idle_timeout(connection, &mut config)?;
+                config
+            }
+            None => {
+                let mut config = Config::default();
+                migrate_stream_idle_timeout(connection, &mut config)?;
+                config
+            }
         };
         config.hydrate_probe_cache(connection);
         Ok(config)
@@ -584,6 +643,14 @@ impl Config {
     /// Structural validation. Script compilation is checked by `Scripts`.
     pub fn validate(&self) -> Vec<ValidationError> {
         let mut errors = Vec::new();
+        for (name, provider) in &self.providers {
+            if let Err(message) = validate_headers(&provider.headers) {
+                errors.push(ValidationError::new(
+                    format!("providers.{name}.headers"),
+                    message,
+                ));
+            }
+        }
         for (name, mm) in &self.mapped_models {
             for target in &mm.targets {
                 if !self.providers.contains_key(&target.provider) {
@@ -698,6 +765,39 @@ impl Config {
         }
         errors
     }
+}
+
+/// The old default closed silent streams after two minutes. The fix adds
+/// downstream keepalive pings, so the idle bound only needs to catch genuinely
+/// dead upstreams; migrate configs that still carry the old default once.
+const LEGACY_STREAM_IDLE_TIMEOUT_MS: u64 = 120_000;
+const MIGRATED_STREAM_IDLE_TIMEOUT_KEY: &str = "migration.stream_idle_timeout_v2";
+
+fn migrate_stream_idle_timeout(
+    connection: &rusqlite::Connection,
+    config: &mut Config,
+) -> Result<(), ConfigError> {
+    let migrated: Option<String> = connection
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            rusqlite::params![MIGRATED_STREAM_IDLE_TIMEOUT_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if migrated.is_some() {
+        return Ok(());
+    }
+    if config.server.stream_idle_timeout_ms == LEGACY_STREAM_IDLE_TIMEOUT_MS {
+        config.server.stream_idle_timeout_ms = ServerConfig::default().stream_idle_timeout_ms;
+        // Persist the new timeout; the marker alone would let the old stored
+        // value come back on the next load.
+        config.save_db(connection)?;
+    }
+    connection.execute(
+        "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)",
+        rusqlite::params![MIGRATED_STREAM_IDLE_TIMEOUT_KEY, "1", now_ms()],
+    )?;
+    Ok(())
 }
 
 /// Load the config from the database, validate it and swap it in; on any
@@ -945,6 +1045,53 @@ default = "deepseek-v4.1-flash"
         let connection = rusqlite::Connection::open(dir.path().join("db.sqlite")).unwrap();
         init_settings(&connection).unwrap();
         assert_eq!(Config::load_db(&connection).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn parses_custom_headers_json_and_rejects_bad_values() {
+        let headers = parse_headers_json(r#"{"x-foo":"bar","X-Count":3,"X-Flag":true}"#).unwrap();
+        assert_eq!(headers["x-foo"], "bar");
+        assert_eq!(headers["X-Count"], "3");
+        assert_eq!(headers["X-Flag"], "true");
+        assert!(parse_headers_json(" ").unwrap().is_empty());
+        assert!(parse_headers_json("[]").is_err());
+        assert!(parse_headers_json(r#"{"bad name":"x"}"#).is_err());
+        assert!(parse_headers_json(r#"{"x-nested":{"a":1}}"#).is_err());
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "p".into(),
+            Provider {
+                headers: [("bad header".to_string(), "v".to_string())].into(),
+                ..Provider::default()
+            },
+        );
+        let errors = cfg.validate();
+        assert!(errors.iter().any(|e| e.field == "providers.p.headers"));
+    }
+
+    #[test]
+    fn legacy_default_stream_idle_timeout_is_migrated_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let connection = rusqlite::Connection::open(dir.path().join("db.sqlite")).unwrap();
+        init_settings(&connection).unwrap();
+        let legacy = "[server]\nstream_idle_timeout_ms = 120000\n";
+        connection
+            .execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES ('config', ?1, 0)",
+                rusqlite::params![legacy],
+            )
+            .unwrap();
+        let loaded = Config::load_db(&connection).unwrap();
+        assert_eq!(loaded.server.stream_idle_timeout_ms, 600_000);
+        // A later explicit choice of 120000 must be preserved after migration.
+        connection
+            .execute(
+                "UPDATE settings SET value = ?1 WHERE key = 'config'",
+                rusqlite::params![legacy],
+            )
+            .unwrap();
+        let loaded_again = Config::load_db(&connection).unwrap();
+        assert_eq!(loaded_again.server.stream_idle_timeout_ms, 120_000);
     }
 
     #[test]

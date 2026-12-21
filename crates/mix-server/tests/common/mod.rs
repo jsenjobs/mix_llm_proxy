@@ -45,6 +45,11 @@ pub enum Reply {
         delay: Duration,
         chunks: Vec<String>,
     },
+    /// Delay before every chunk, exercising keepalives between events.
+    SsePaced {
+        delay: Duration,
+        chunks: Vec<String>,
+    },
     /// Emits the chunks, then fails the response body stream (simulates an
     /// upstream connection dropping mid-body).
     BrokenStream {
@@ -128,6 +133,7 @@ async fn handler(
             .into_response(),
         Reply::Sse { chunks } => sse(chunks, None),
         Reply::SseDelayed { delay, chunks } => sse(chunks, Some(delay)),
+        Reply::SsePaced { delay, chunks } => sse_paced(chunks, delay),
         Reply::BrokenStream {
             content_type,
             chunks,
@@ -151,6 +157,20 @@ fn sse(chunks: Vec<String>, delay: Option<Duration>) -> Response {
                 .map(|chunk| (Ok::<_, std::io::Error>(chunk), (chunks, None)))
         },
     );
+    Response::builder()
+        .status(200)
+        .header("content-type", "text/event-stream")
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap()
+}
+
+fn sse_paced(chunks: Vec<String>, delay: Duration) -> Response {
+    let stream = futures_util::stream::unfold(chunks.into_iter(), move |mut chunks| async move {
+        tokio::time::sleep(delay).await;
+        chunks
+            .next()
+            .map(|chunk| (Ok::<_, std::io::Error>(chunk), chunks))
+    });
     Response::builder()
         .status(200)
         .header("content-type", "text/event-stream")

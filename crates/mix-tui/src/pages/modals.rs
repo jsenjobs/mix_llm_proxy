@@ -266,7 +266,10 @@ pub fn detail_modal(
         if let Some(health) = circuit_view
             && !circuit_skipped
         {
-            detail_text.push_str(&format!(" · 熔断 {}", crate::pages::health::target_label(*health)));
+            detail_text.push_str(&format!(
+                " · 熔断 {}",
+                crate::pages::health::target_label(*health)
+            ));
         }
         let error_text = attempt.error_message.clone().unwrap_or_else(|| "—".into());
         let mut card = view()
@@ -294,15 +297,13 @@ pub fn detail_modal(
                             .text_color(nsh_base::theme().muted_foreground),
                     ),
             )
-            .child(
-                text(error_text)
-                    .text_size(px(11.0))
-                    .text_color(if succeeded || circuit_skipped || cancelled {
-                        nsh_base::theme().muted_foreground
-                    } else {
-                        nsh_base::theme().destructive
-                    }),
-            );
+            .child(text(error_text).text_size(px(11.0)).text_color(
+                if succeeded || circuit_skipped || cancelled {
+                    nsh_base::theme().muted_foreground
+                } else {
+                    nsh_base::theme().destructive
+                },
+            ));
         if let Some(request) = &attempt.request_body {
             card = card.child(io_block("请求参数", request));
         }
@@ -403,6 +404,11 @@ pub fn edit_provider(ui: &Rc<Ui>) {
     let name_value = signal(name.clone());
     let base_value = signal(provider.base_url.clone());
     let key_value = signal(provider.api_key.clone());
+    let headers_value = signal(if provider.headers.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&provider.headers).unwrap_or_default()
+    });
     set_kind(KitKind::Provider);
     PROVIDER_ORIGINAL.with(|slot| *slot.borrow_mut() = Some(name.clone()));
     ui.kit.set(Some(KitState {
@@ -424,6 +430,11 @@ pub fn edit_provider(ui: &Rc<Ui>) {
                 value: key_value,
                 placeholder: "sk-…".into(),
             },
+            KitField::Text {
+                label: "自定义 Headers（JSON）".into(),
+                value: headers_value,
+                placeholder: "{\"x-foo\":\"bar\"}".into(),
+            },
         ],
         focus: signal(0),
         hint: format!("Tab 切换字段 · Enter / {} 保存 · Esc 取消", save_hint(ui)),
@@ -443,10 +454,18 @@ fn commit_provider(ui: &Rc<Ui>, state: KitState) -> bool {
     let new_name = text_of(0);
     let base = text_of(1);
     let key = text_of(2);
+    let headers_text = text_of(3);
     if new_name.is_empty() {
         state.error.set("供应商名称不能为空".into());
         return false;
     }
+    let headers = match mix_core::config::parse_headers_json(&headers_text) {
+        Ok(headers) => headers,
+        Err(error) => {
+            state.error.set(error);
+            return false;
+        }
+    };
     let old_name = PROVIDER_ORIGINAL
         .with(|slot| slot.borrow().clone())
         .unwrap_or_default();
@@ -461,6 +480,7 @@ fn commit_provider(ui: &Rc<Ui>, state: KitState) -> bool {
         if let Some(mut provider) = draft.config.providers.remove(&old_name) {
             provider.base_url = base;
             provider.api_key = key;
+            provider.headers = headers;
             draft.config.providers.insert(new_name.clone(), provider);
         }
         if new_name != old_name {
@@ -743,7 +763,10 @@ pub fn edit_target(ui: &Rc<Ui>) {
             },
         ],
         focus: signal(0),
-        hint: format!("Enter 打开选择 · ←→ 快速切换 · Tab 切字段 · {} 保存 · Esc 取消", save_hint(ui)),
+        hint: format!(
+            "Enter 打开选择 · ←→ 快速切换 · Tab 切字段 · {} 保存 · Esc 取消",
+            save_hint(ui)
+        ),
         error: signal(String::new()),
     }));
 }
@@ -790,7 +813,10 @@ pub fn add_target(ui: &Rc<Ui>) {
             },
         ],
         focus: signal(0),
-        hint: format!("Enter 打开选择 · ←→ 快速切换 · Tab 切字段 · {} 保存 · Esc 取消", save_hint(ui)),
+        hint: format!(
+            "Enter 打开选择 · ←→ 快速切换 · Tab 切字段 · {} 保存 · Esc 取消",
+            save_hint(ui)
+        ),
         error: signal(String::new()),
     }));
 }
@@ -908,7 +934,10 @@ pub fn edit_setting(ui: &Rc<Ui>) {
                 index: choice,
             }],
             focus: signal(0),
-            hint: format!("Enter 打开选择 · ←→ 快速切换 · {} 保存 · Esc 取消", save_hint(ui)),
+            hint: format!(
+                "Enter 打开选择 · ←→ 快速切换 · {} 保存 · Esc 取消",
+                save_hint(ui)
+            ),
             error: signal(String::new()),
         }));
         return;
@@ -1014,7 +1043,10 @@ pub fn add_agent(ui: &Rc<Ui>) {
             },
         ],
         focus: signal(0),
-        hint: format!("Tab 切字段 · Enter 打开选择 · ←→ 快速切换 · {} 保存 · Esc 取消", save_hint(ui)),
+        hint: format!(
+            "Tab 切字段 · Enter 打开选择 · ←→ 快速切换 · {} 保存 · Esc 取消",
+            save_hint(ui)
+        ),
         error: signal(String::new()),
     }));
 }
