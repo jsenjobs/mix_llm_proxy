@@ -166,10 +166,6 @@ fn surface_custom(
     initial.save_db(&connection).unwrap();
     drop(connection);
     let gateway = mix_tui::state::Gateway::start(initial).unwrap();
-    mix_tui::app::install(
-        Arc::new(gateway),
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    );
     let (tx, rx) = crossbeam_channel::unbounded();
     let mut options = AppOptions::default();
     options.wake = Some(Arc::new(move || {
@@ -178,6 +174,11 @@ fn surface_custom(
     options.cache = CacheOptions::off();
     options.limits = nsh_engine::Limits::standalone();
     configure(&mut options);
+    mix_tui::app::install(
+        Arc::new(gateway),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        mix_tui::terminal::logos_enabled(&options.capabilities),
+    );
     let mut view = AppView::new(options);
     let root = match tokens {
         Some(tokens) => Root::of::<mix_tui::app::App>().tokens(tokens),

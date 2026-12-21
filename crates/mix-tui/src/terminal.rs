@@ -65,12 +65,23 @@ pub fn capabilities() -> TerminalCapabilities {
     let term_program = std::env::var("TERM_PROGRAM").unwrap_or_default();
     let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
     capabilities.colors = color_depth(&term, &colorterm, &term_program, no_color);
+    let graphics_env = std::env::var("MIX_TUI_GRAPHICS").ok();
+    capabilities.graphics = graphics_override(graphics_env.as_deref()).unwrap_or_else(|| {
+        let multiplexer = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
+        if kitty_graphics(&term, &term_program, multiplexer) {
+            nsh_platform_tui::Graphics::KittyPlaceholders
+        } else {
+            nsh_platform_tui::Graphics::Blocks
+        }
+    });
 
-    // Query OSC 10 (foreground), OSC 11 (background) and DA1 as the stop.
-    let query = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[c";
+    // Query OSC 10 (foreground), OSC 11 (background), CSI 16 t (cell size)
+    // and DA1 as the stop.
+    let query = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[16t\x1b[c";
     let Some(replies) = query_terminal(query, Duration::from_millis(300)) else {
         return capabilities;
     };
+    capabilities.cell_pixels = parse_cell_pixels(&replies);
     let mut background = None;
     let mut foreground = None;
     let mut seen = 0;
@@ -186,6 +197,63 @@ fn color_depth(term: &str, colorterm: &str, term_program: &str, no_color: bool) 
         // on light terminals.
         ColorDepth::Ansi256
     }
+}
+
+/// Whether harness logos may be drawn as images. nsh only keeps kitty
+/// placeholders with 24-bit color; lower depths downgrade to blocks, which
+/// omit icon-sized images, so the text icon remains the fallback there.
+pub fn logos_enabled(capabilities: &TerminalCapabilities) -> bool {
+    capabilities.graphics == nsh_platform_tui::Graphics::KittyPlaceholders
+        && capabilities.colors == ColorDepth::TrueColor
+}
+
+/// Whether the terminal understands kitty graphics placeholders. Screen and
+/// tmux drop them by default, where they show up as missing glyphs.
+pub fn kitty_graphics(term: &str, term_program: &str, multiplexer: bool) -> bool {
+    let term = term.to_ascii_lowercase();
+    let term_program = term_program.to_ascii_lowercase();
+    if multiplexer || term.starts_with("tmux") || term.starts_with("screen") {
+        return false;
+    }
+    matches!(term_program.as_str(), "ghostty" | "rex" | "kitty")
+        || term.contains("kitty")
+        || term.contains("ghostty")
+}
+
+/// `MIX_TUI_GRAPHICS=kitty|blocks` overrides graphics detection.
+fn graphics_override(value: Option<&str>) -> Option<nsh_platform_tui::Graphics> {
+    match value? {
+        "blocks" => Some(nsh_platform_tui::Graphics::Blocks),
+        "kitty" => Some(nsh_platform_tui::Graphics::KittyPlaceholders),
+        _ => None,
+    }
+}
+
+/// Parse the `CSI 6 ; height ; width t` reply to the cell-size query `CSI 16 t`.
+fn parse_cell_pixels(replies: &[u8]) -> Option<nsh_core::Size<nsh_core::geometry::DevicePixels>> {
+    use nsh_core::geometry::DevicePixels;
+
+    let mut rest = replies;
+    while let Some(pos) = rest.windows(4).position(|w| w == b"\x1b[6;") {
+        let after = &rest[pos + 4..];
+        if let Some(end) = after.iter().position(|&b| b == b't')
+            && let Ok(text) = std::str::from_utf8(&after[..end])
+        {
+            let mut parts = text.split(';');
+            if let (Some(height), Some(width), None) = (parts.next(), parts.next(), parts.next())
+                && let (Ok(height), Ok(width)) = (height.parse::<i32>(), width.parse::<i32>())
+                && height > 0
+                && width > 0
+            {
+                return Some(nsh_core::Size::new(
+                    DevicePixels(width),
+                    DevicePixels(height),
+                ));
+            }
+        }
+        rest = &rest[pos + 4..];
+    }
+    None
 }
 
 /// `rgb:RRRR/GGGG/BBBB` (1–4 hex digits per channel).
@@ -445,5 +513,54 @@ mod tests {
             color_depth("xterm-256color", "", "", true),
             ColorDepth::Monochrome
         );
+    }
+
+    #[test]
+    fn kitty_graphics_detects_supported_terminals() {
+        assert!(kitty_graphics("xterm-256color", "rex", false));
+        assert!(kitty_graphics("xterm-ghostty", "", false));
+        assert!(kitty_graphics("xterm-kitty", "", false));
+        assert!(kitty_graphics("xterm-256color", "Ghostty", false));
+        assert!(!kitty_graphics("xterm-256color", "", false));
+        assert!(!kitty_graphics("xterm-256color", "rio", false));
+        assert!(!kitty_graphics("tmux-256color", "ghostty", true));
+        assert!(!kitty_graphics("screen.xterm-256color", "ghostty", false));
+        assert!(!kitty_graphics("xterm-256color", "rex", true));
+    }
+
+    #[test]
+    fn logos_require_kitty_placeholders_and_truecolor() {
+        let mut caps = TerminalCapabilities::default();
+        caps.graphics = nsh_platform_tui::Graphics::KittyPlaceholders;
+        caps.colors = ColorDepth::TrueColor;
+        assert!(logos_enabled(&caps));
+        caps.colors = ColorDepth::Ansi256;
+        assert!(!logos_enabled(&caps));
+        caps.colors = ColorDepth::Monochrome;
+        assert!(!logos_enabled(&caps));
+        caps.colors = ColorDepth::TrueColor;
+        caps.graphics = nsh_platform_tui::Graphics::Blocks;
+        assert!(!logos_enabled(&caps));
+    }
+
+    #[test]
+    fn cell_pixel_reply_is_parsed() {
+        let size = parse_cell_pixels(b"\x1b[6;20;10t").unwrap();
+        assert_eq!((size.width.0, size.height.0), (10, 20));
+        assert!(parse_cell_pixels(b"\x1b[?1;2c").is_none());
+    }
+
+    #[test]
+    fn graphics_override_reads_both_modes() {
+        assert_eq!(
+            graphics_override(Some("blocks")),
+            Some(nsh_platform_tui::Graphics::Blocks)
+        );
+        assert_eq!(
+            graphics_override(Some("kitty")),
+            Some(nsh_platform_tui::Graphics::KittyPlaceholders)
+        );
+        assert_eq!(graphics_override(Some("bogus")), None);
+        assert_eq!(graphics_override(None), None);
     }
 }

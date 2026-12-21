@@ -125,6 +125,8 @@ pub struct Ui {
     pub kit: Signal<Option<crate::kit::KitState>>,
     /// The option chooser opened above the active form, if any.
     pub chooser: Signal<Option<crate::kit::ChooserState>>,
+    /// Whether harness logos render as terminal images; fixed per process.
+    pub logos: bool,
 }
 
 /// A shareable handle to the UI signals for the pages module.
@@ -138,11 +140,13 @@ pub struct ConfigDraft {
 
 static INSTALLED: std::sync::Mutex<Option<Arc<Gateway>>> = std::sync::Mutex::new(None);
 static QUIT_FLAG: std::sync::Mutex<Option<QuitFlag>> = std::sync::Mutex::new(None);
+static LOGOS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Hand the gateway to the component tree; `run` calls this before loading.
-pub fn install(gateway: Arc<Gateway>, quit: QuitFlag) {
+pub fn install(gateway: Arc<Gateway>, quit: QuitFlag, logos: bool) {
     *INSTALLED.lock().unwrap() = Some(gateway);
     *QUIT_FLAG.lock().unwrap() = Some(quit);
+    LOGOS.store(logos, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn quit_flag() -> QuitFlag {
@@ -211,6 +215,7 @@ pub fn state() -> std::rc::Rc<Ui> {
                 ),
                 kit: signal(None),
                 chooser: signal(None),
+                logos: LOGOS.load(std::sync::atomic::Ordering::Relaxed),
                 gateway,
             })
         })

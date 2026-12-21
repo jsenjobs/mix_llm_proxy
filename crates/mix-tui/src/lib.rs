@@ -55,7 +55,13 @@ pub fn run() -> anyhow::Result<()> {
 fn run_surface(gateway: Gateway) -> anyhow::Result<()> {
     let gateway = Arc::new(gateway);
     let quit: app::QuitFlag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    app::install(gateway.clone(), quit.clone());
+    // Draw with the terminal's own foreground, background and ANSI accents
+    // instead of nsh's ramp fills: the ramp is derived from the colors one
+    // front end reports, which can disagree with another viewer's
+    // appearance (or with a theme switched while the TUI runs).
+    let capabilities = terminal::surface_capabilities(terminal::capabilities());
+    let logos = terminal::logos_enabled(&capabilities);
+    app::install(gateway.clone(), quit.clone(), logos);
     let (wake_tx, wake_rx) = crossbeam_channel::unbounded::<()>();
     let mut options = AppOptions::default();
     options.wake = Some(Arc::new(move || {
@@ -63,11 +69,7 @@ fn run_surface(gateway: Gateway) -> anyhow::Result<()> {
     }));
     options.cache = nsh_engine::CacheOptions::off();
     options.limits = nsh_engine::Limits::standalone();
-    // Draw with the terminal's own foreground, background and ANSI accents
-    // instead of nsh's ramp fills: the ramp is derived from the colors one
-    // front end reports, which can disagree with another viewer's
-    // appearance (or with a theme switched while the TUI runs).
-    options.capabilities = terminal::surface_capabilities(terminal::capabilities());
+    options.capabilities = capabilities;
     let mut view = AppView::new(options);
     let tokens = theme::tokens_without_surfaces();
     view.load(App::Rust(Root::of::<app::App>().tokens(tokens)))?;
