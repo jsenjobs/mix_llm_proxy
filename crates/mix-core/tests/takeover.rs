@@ -117,6 +117,20 @@ fn codex_apply_is_idempotent_and_refuses_foreign_top_level_keys() {
     assert!(first.contains("base_url = \"http://127.0.0.1:15722/codex/default/v1\""));
     assert!(first.contains("wire_api = \"responses\""));
     assert!(first.contains("model = \"m\""));
+    // The selector keys must stay top-level, not end up inside the managed
+    // provider table (Codex ignores them there).
+    let parsed: toml::Value = toml::from_str(&first).unwrap();
+    assert_eq!(
+        parsed.get("model_provider").and_then(toml::Value::as_str),
+        Some("mix-llm-proxy")
+    );
+    assert_eq!(
+        parsed.get("model").and_then(toml::Value::as_str),
+        Some("m")
+    );
+    let provider = &parsed["model_providers"]["mix-llm-proxy"];
+    assert!(provider.get("model").is_none(), "{first}");
+    assert!(provider.get("model_provider").is_none(), "{first}");
 
     // A hand edit makes it drift.
     let drifted = first.replace("127.0.0.1:15722", "127.0.0.1:9999");
@@ -140,6 +154,40 @@ fn codex_apply_is_idempotent_and_refuses_foreign_top_level_keys() {
         TakeoverStatus::Applied
     );
     let _ = &mut config;
+}
+
+#[test]
+fn codex_apply_repairs_legacy_nested_selector_keys() {
+    let (_dir, paths, config) = setup();
+    let file = paths.codex_config();
+    // Older builds emitted the managed provider table before the top-level
+    // keys, so Codex parsed `model`/`model_provider` as provider fields and
+    // ignored them. Re-applying must lift them back to the top level.
+    fs::write(
+        &file,
+        "# BEGIN mix_llm_proxy managed\n\
+[model_providers.mix-llm-proxy]\n\
+name = \"mix-llm-proxy\"\n\
+base_url = \"http://127.0.0.1:9999/codex/default/v1\"\n\
+wire_api = \"responses\"\n\
+# END mix_llm_proxy managed\n\
+\n\
+model_provider = \"mix-llm-proxy\"\n\
+model = \"m\"\n",
+    )
+    .unwrap();
+    takeover::apply(&paths, &config, AgentKind::Codex).unwrap();
+    let text = fs::read_to_string(&file).unwrap();
+    let parsed: toml::Value = toml::from_str(&text).unwrap();
+    assert_eq!(parsed["model_provider"].as_str(), Some("mix-llm-proxy"));
+    assert_eq!(parsed["model"].as_str(), Some("m"));
+    let provider = &parsed["model_providers"]["mix-llm-proxy"];
+    assert!(provider.get("model").is_none(), "{text}");
+    assert!(provider.get("model_provider").is_none(), "{text}");
+    assert!(provider["base_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("http://127.0.0.1:15722/codex/default/v1"));
 }
 
 #[test]

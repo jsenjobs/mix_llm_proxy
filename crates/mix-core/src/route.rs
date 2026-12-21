@@ -127,14 +127,18 @@ pub fn exposed_models_for(cfg: &Config, protocol: Protocol) -> Vec<(String, Opti
 }
 
 /// The `invalid_model` error message, listing what the gateway does serve.
-pub fn model_not_exposed_message(protocol: Protocol, available: &[String]) -> String {
+pub fn model_not_exposed_message(
+    protocol: Protocol,
+    requested: &str,
+    available: &[String],
+) -> String {
     let list = if available.is_empty() {
         "(none)".to_string()
     } else {
         available.join(", ")
     };
     format!(
-        "model is not exposed for protocol {}; available models: {list}",
+        "model `{requested}` is not exposed for protocol {}; available models: {list}",
         protocol.key()
     )
 }

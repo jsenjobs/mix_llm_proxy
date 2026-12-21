@@ -230,7 +230,11 @@ pub async fn execute(
         };
         return Err(FinalError {
             status: StatusCode::BAD_REQUEST,
-            message: route::model_not_exposed_message(protocol, &available),
+            message: route::model_not_exposed_message(
+                protocol,
+                &ctx.external_model,
+                &available,
+            ),
             attempts: Vec::new(),
         });
     };

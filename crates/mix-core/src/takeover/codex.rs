@@ -93,10 +93,12 @@ fn managed_document(original: &str, config: &Config) -> Result<String, TakeoverE
     {
         doc["model"] = value(model.clone());
     }
-    let mut output = String::new();
+    // Serialize the user's document (including the new top-level keys) first;
+    // toml_edit emits root keys before tables. The managed provider table goes
+    // last so its `[model_providers...]` header cannot swallow keys emitted
+    // after it.
+    let mut output = doc.to_string();
     output.push_str(&managed_block(config, profile));
-    output.push('\n');
-    output.push_str(&doc.to_string());
     Ok(output)
 }
 
