@@ -17,6 +17,7 @@ crossterm = { version = "0.29", features = ["event-stream"] }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 anyhow = "1"
 nsh-engine = "0.9.0"
+base64 = "0.22"
 crossbeam-channel = "0.5"
 arc-swap = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }

@@ -10,6 +10,7 @@ use ratatui_crossterm::CrosstermBackend;
 pub mod app;
 pub mod components;
 pub mod format;
+pub mod harness_icons;
 pub mod keys;
 pub mod kit;
 pub mod pages;
