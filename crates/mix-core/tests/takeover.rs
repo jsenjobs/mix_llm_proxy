@@ -117,6 +117,19 @@ fn codex_apply_is_idempotent_and_refuses_foreign_top_level_keys() {
     assert!(first.contains("base_url = \"http://127.0.0.1:15722/codex/default/v1\""));
     assert!(first.contains("wire_api = \"responses\""));
     assert!(first.contains("model = \"m\""));
+    // Codex reads its model list from `model_catalog_json`, so takeover must
+    // point at the catalog it wrote and the catalog must list the proxy model
+    // with the mapped context window.
+    let catalog = paths.codex_model_catalog();
+    assert!(first.contains(&format!(
+        "model_catalog_json = \"{}\"",
+        catalog.display()
+    )));
+    let parsed_catalog: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&catalog).unwrap()).unwrap();
+    assert_eq!(parsed_catalog["models"][0]["slug"], "m");
+    assert_eq!(parsed_catalog["models"][0]["display_name"], "m");
+    assert_eq!(parsed_catalog["models"][0]["context_window"], 1_000_000);
     // The selector keys must stay top-level, not end up inside the managed
     // provider table (Codex ignores them there).
     let parsed: toml::Value = toml::from_str(&first).unwrap();
@@ -181,6 +194,7 @@ model = \"m\"\n",
     let parsed: toml::Value = toml::from_str(&text).unwrap();
     assert_eq!(parsed["model_provider"].as_str(), Some("mix-llm-proxy"));
     assert_eq!(parsed["model"].as_str(), Some("m"));
+    assert!(parsed["model_catalog_json"].as_str().is_some(), "{text}");
     let provider = &parsed["model_providers"]["mix-llm-proxy"];
     assert!(provider.get("model").is_none(), "{text}");
     assert!(provider.get("model_provider").is_none(), "{text}");
@@ -202,6 +216,7 @@ fn codex_revert_restores_previous_bytes() {
     assert!(fs::read_to_string(&file).unwrap().contains("mix-llm-proxy"));
     takeover::revert(&paths, AgentKind::Codex).unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    assert!(!paths.codex_model_catalog().exists());
 }
 
 #[test]

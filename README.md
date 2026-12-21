@@ -208,6 +208,7 @@ HarnessSpec {
 # ~/.codex/config.toml
 model_provider = "mix-llm-proxy"
 model = "deepseek-v4.1-flash"
+model_catalog_json = "/Users/<you>/.codex/mix-llm-proxy-model-catalog.json"
 
 [model_providers.mix-llm-proxy]
 name = "mix-llm-proxy"
@@ -216,6 +217,8 @@ wire_api = "responses"
 requires_openai_auth = false
 experimental_bearer_token = "PROXY_MANAGED"
 ```
+
+Codex 不会从 `GET /v1/models` 发现模型，而是读取 `model_catalog_json` 指向的模型目录 JSON。接管会同时写入 `~/.codex/mix-llm-proxy-model-catalog.json`（包含该配置暴露的模型及其上下文窗口），并把 `model_catalog_json` 设为该路径；如果 `config.toml` 已有指向别处的 `model_catalog_json`，接管会报冲突而不是覆盖。
 
 或直接在 TUI 的 Harness 页选择 `codex/default` 后按 Space 切到「接管」，自动写入并备份原文件。
 

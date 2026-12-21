@@ -466,6 +466,14 @@ impl TakeoverPaths {
         self.home.join(".codex").join("config.toml")
     }
 
+    /// Codex reads model lists from a catalog file rather than the `/models`
+    /// endpoint; takeover writes this one and points `model_catalog_json` at it.
+    pub fn codex_model_catalog(&self) -> PathBuf {
+        self.home
+            .join(".codex")
+            .join("mix-llm-proxy-model-catalog.json")
+    }
+
     pub fn dsh_profile_patch(&self, profile: &str) -> PathBuf {
         self.home
             .join(".dsh")
