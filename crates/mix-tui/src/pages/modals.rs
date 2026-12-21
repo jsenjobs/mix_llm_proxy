@@ -33,6 +33,7 @@ pub fn modal_root(ui: Rc<Ui>) -> impl IntoElement {
                 body = body.child(kit::field(index, field.clone(), focus));
             }
             return kit::modal(
+                state.icon,
                 state.title.clone(),
                 state.subtitle.clone(),
                 560.0,
@@ -313,6 +314,7 @@ pub fn detail_modal(
         body = body.child(card);
     }
     kit::modal(
+        None,
         "请求详情".into(),
         "按 Esc 或 Enter 关闭".into(),
         640.0,
@@ -412,6 +414,7 @@ pub fn edit_provider(ui: &Rc<Ui>) {
     set_kind(KitKind::Provider);
     PROVIDER_ORIGINAL.with(|slot| *slot.borrow_mut() = Some(name.clone()));
     ui.kit.set(Some(KitState {
+        icon: None,
         title: format!("编辑供应商 · {name}"),
         subtitle: "名称唯一；Base URL 指向供应商的 OpenAI/Anthropic 兼容入口".into(),
         fields: vec![
@@ -579,6 +582,7 @@ fn model_form(
     save_key: String,
 ) -> KitState {
     KitState {
+        icon: None,
         title,
         subtitle: "对外暴露的模型名；供应商模型目标在右侧详情面板添加".into(),
         fields: vec![
@@ -749,6 +753,7 @@ pub fn edit_target(ui: &Rc<Ui>) {
         })
     });
     ui.kit.set(Some(KitState {
+        icon: None,
         title: format!("编辑目标 · {name}"),
         subtitle: "从已探测的供应商模型中选择；协议能力随供应商模型走".into(),
         fields: vec![
@@ -799,6 +804,7 @@ pub fn add_target(ui: &Rc<Ui>) {
         })
     });
     ui.kit.set(Some(KitState {
+        icon: None,
         title: format!("新增目标 · {name}"),
         subtitle: "从已探测的供应商模型中选择；顺序就是故障转移顺序".into(),
         fields: vec![
@@ -926,6 +932,7 @@ pub fn edit_setting(ui: &Rc<Ui>) {
             mix_core::config::KeyPreset::Vim => 1,
         });
         ui.kit.set(Some(KitState {
+            icon: None,
             title: row.label().into(),
             subtitle: format!("{} · {}", row.group(), row.help()),
             fields: vec![KitField::Select {
@@ -943,6 +950,7 @@ pub fn edit_setting(ui: &Rc<Ui>) {
         return;
     }
     ui.kit.set(Some(KitState {
+        icon: None,
         title: row.label().into(),
         subtitle: format!("{} · {}", row.group(), row.help()),
         fields: vec![KitField::Text {
@@ -1026,6 +1034,7 @@ pub fn add_agent(ui: &Rc<Ui>) {
     AGENT_ACTION.with(|slot| *slot.borrow_mut() = Some(AgentAction::New));
     set_kind(KitKind::Agent);
     ui.kit.set(Some(KitState {
+        icon: None,
         title: "新增 Harness 配置".into(),
         subtitle: "同一个 Harness 可以有多套命名配置；配置名会进入 HTTP 路径".into(),
         fields: vec![
@@ -1099,11 +1108,8 @@ pub fn edit_agent(ui: &Rc<Ui>) {
         });
     }
     ui.kit.set(Some(KitState {
-        title: format!(
-            "编辑 Harness · {} {}",
-            agents::icon(selected.kind),
-            selected.name
-        ),
+        icon: Some(selected.kind),
+        title: format!("编辑 Harness · {}", selected.name),
         subtitle: if named {
             "角色名由 Harness 预定义；为每个角色选择一个映射模型，不映射的角色不会暴露".into()
         } else {

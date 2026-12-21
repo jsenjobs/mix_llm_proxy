@@ -37,6 +37,7 @@ pub enum KitField {
 /// The open editor: a title, a subtitle and its fields.
 #[derive(Clone, PartialEq)]
 pub struct KitState {
+    pub icon: Option<mix_core::takeover::AgentKind>,
     pub title: String,
     pub subtitle: String,
     pub fields: Vec<KitField>,
@@ -50,6 +51,7 @@ pub struct KitState {
 
 /// The shared scrim + card frame. `body` fills the card under the title.
 pub fn modal(
+    icon: Option<mix_core::takeover::AgentKind>,
     title: String,
     subtitle: String,
     width: f32,
@@ -58,6 +60,15 @@ pub fn modal(
     // A `dialog` is nsh's modal layer: the TUI mounts it over the whole
     // surface (a plain absolute view is laid out in the page column).
     let theme = nsh_base::theme();
+    let heading = view().flex_row().items_center().gap_2();
+    let heading = match icon {
+        Some(kind) => heading.child(crate::logos::harness_logo(
+            kind,
+            16.0,
+            nsh_base::theme().foreground,
+        )),
+        None => heading,
+    };
     nsh_core::element::modal().child(
         view()
             .flex_1()
@@ -79,12 +90,12 @@ pub fn modal(
                         view()
                             .flex_col()
                             .gap_1()
-                            .child(
+                            .child(heading.child(
                                 text(title)
                                     .text_size(px(15.0))
                                     .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
                                     .text_color(nsh_base::theme().foreground),
-                            )
+                            ))
                             .child(
                                 text(subtitle)
                                     .text_size(px(12.0))

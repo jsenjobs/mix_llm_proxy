@@ -320,16 +320,16 @@ fn agent_panel(ui: Rc<Ui>) -> impl IntoElement {
                     .gap_2()
                     .child(
                         view()
-                            .w(px(120.0))
+                            .w(px(136.0))
                             .flex_shrink_0()
                             .flex_row()
                             .items_center()
                             .gap_1()
-                            .child(
-                                text(crate::pages::agents::icon(kind))
-                                    .text_size(px(12.0))
-                                    .text_color(nsh_base::theme().foreground),
-                            )
+                            .child(crate::logos::harness_logo(
+                                kind,
+                                16.0,
+                                nsh_base::theme().foreground,
+                            ))
                             .child(
                                 text(kind.key())
                                     .truncate()

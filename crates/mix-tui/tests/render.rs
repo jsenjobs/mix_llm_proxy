@@ -155,6 +155,17 @@ fn surface_custom(
     crossbeam_channel::Receiver<()>,
     Terminal<TestBackend>,
 ) {
+    let (view, rx) = boot(dir, initial, configure, tokens);
+    let terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    (view, rx, terminal)
+}
+
+fn boot(
+    dir: &std::path::Path,
+    initial: mix_core::config::Config,
+    configure: impl FnOnce(&mut AppOptions),
+    tokens: Option<nsh_core::element::Tokens>,
+) -> (AppView, crossbeam_channel::Receiver<()>) {
     // Each test gets its own data directory, so its database is isolated.
     unsafe { std::env::set_var("MIX_LLM_PROXY_HOME", dir.join("data")) };
     // Takeover paths must never point at the developer's real harness configs.
@@ -188,8 +199,66 @@ fn surface_custom(
     // A terminal with focus reporting reports the focus on start; the
     // platform drops keys while it believes the window is unfocused.
     view.handle(nsh_platform_tui::Input::Focus(true));
-    let terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    (view, rx)
+}
+
+fn kitty_options(options: &mut AppOptions) {
+    options.capabilities.graphics = nsh_platform_tui::Graphics::KittyPlaceholders;
+    options.capabilities.colors = nsh_platform_tui::ColorDepth::TrueColor;
+    options.capabilities.cell_pixels = Some(nsh_core::Size::new(
+        nsh_core::geometry::DevicePixels(8),
+        nsh_core::geometry::DevicePixels(16),
+    ));
+}
+
+fn kitty_surface(
+    dir: &std::path::Path,
+) -> (
+    AppView,
+    crossbeam_channel::Receiver<()>,
+    Terminal<nsh_platform_tui::MeasuredBackend<TestBackend>>,
+) {
+    let (view, rx) = boot(dir, config(), kitty_options, None);
+    let terminal = Terminal::new(view.measure_backend(TestBackend::new(120, 40))).unwrap();
     (view, rx, terminal)
+}
+
+fn measured_rows(
+    terminal: &Terminal<nsh_platform_tui::MeasuredBackend<TestBackend>>,
+) -> Vec<String> {
+    let buffer = terminal.backend().inner().buffer();
+    (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol().to_string())
+                .collect::<String>()
+        })
+        .collect()
+}
+
+fn draw_measured_until(
+    view: &mut AppView,
+    terminal: &mut Terminal<nsh_platform_tui::MeasuredBackend<TestBackend>>,
+    rx: &crossbeam_channel::Receiver<()>,
+    done: impl Fn(&[String]) -> bool,
+) -> Vec<String> {
+    // Unlike the TestBackend helper, do not clear each frame: MeasuredBackend
+    // keeps the kitty transmission sequence on the first Cell's symbol, and
+    // clearing would drop it.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .unwrap();
+        let rows = measured_rows(terminal);
+        if done(&rows) {
+            return rows;
+        }
+        assert!(
+            rx.recv_deadline(deadline).is_ok(),
+            "timed out: {rows:#?}"
+        );
+    }
 }
 
 /// The tests share one process-global data directory env var, so they run
@@ -376,6 +445,104 @@ fn overview_keeps_harness_icon_and_name_on_one_line() {
         assert!(row.contains(icon), "{name} icon wrapped away: {row}");
         assert!(row.contains(name), "{name} name wrapped: {row}");
     }
+}
+
+#[test]
+fn kitty_overview_renders_logo_placeholders_without_wrapping() {
+    let _serial = lock();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut view, rx, mut terminal) = kitty_surface(dir.path());
+    let rows = draw_measured_until(&mut view, &mut terminal, &rx, |rows| {
+        rows.iter().any(|r| r.contains("claude-desktop"))
+            && rows.iter().any(|r| r.contains('\u{10EEEE}'))
+    });
+    assert!(
+        rows.concat().contains("\x1b_Ga=T,U=1,f=100"),
+        "no kitty transmission"
+    );
+    for key in ["codex", "claude-desktop"] {
+        let row = rows
+            .iter()
+            .find(|r| r.contains(key))
+            .unwrap_or_else(|| panic!("missing {key}: {rows:#?}"));
+        assert!(
+            row.contains('\u{10EEEE}'),
+            "{key} row has no placeholder: {row:?}"
+        );
+        assert!(
+            !row.contains('⬡') && !row.contains('▣'),
+            "{key} still text icon: {row:?}"
+        );
+    }
+}
+
+#[test]
+fn kitty_harness_detail_and_editor_render_logo_placeholders() {
+    let _serial = lock();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut view, rx, mut terminal) = kitty_surface(dir.path());
+    draw_measured_until(&mut view, &mut terminal, &rx, |rows| {
+        rows.concat().contains("Harness") && rows.iter().any(|r| r.contains('\u{10EEEE}'))
+    });
+    press(&mut view, "down");
+    press(&mut view, "down");
+    press(&mut view, "down");
+    press(&mut view, "right");
+    let rows = draw_measured_until(&mut view, &mut terminal, &rx, |rows| {
+        let joined = rows.concat();
+        joined.contains("codex/default")
+            && joined.contains("Harness · codex")
+            && rows
+                .iter()
+                .any(|r| squeeze(r).contains("Harness·codex") && r.contains('\u{10EEEE}'))
+    });
+    let title = rows
+        .iter()
+        .find(|r| squeeze(r.as_str()).contains("Harness·codex"))
+        .unwrap_or_else(|| panic!("missing detail title: {rows:#?}"));
+    assert!(
+        title.contains('\u{10EEEE}'),
+        "detail title has no logo: {title:?}"
+    );
+    press(&mut view, "right");
+    press(&mut view, "enter");
+    let rows = draw_measured_until(&mut view, &mut terminal, &rx, |rows| {
+        rows.iter().any(|r| {
+            let squeezed = squeeze(r);
+            squeezed.contains("Harness·default") && r.contains('\u{10EEEE}')
+        })
+    });
+    let heading = rows
+        .iter()
+        .find(|r| squeeze(r.as_str()).contains("Harness·default"))
+        .unwrap();
+    assert!(
+        squeeze(heading.as_str()).contains('编') && squeeze(heading.as_str()).contains('辑'),
+        "editor heading not rendered: {heading:?}"
+    );
+    assert!(
+        heading.contains('\u{10EEEE}'),
+        "editor title has no logo: {heading:?}"
+    );
+}
+
+#[test]
+fn kitty_capability_without_truecolor_falls_back_to_text_icons() {
+    let _serial = lock();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut view, _rx, mut terminal) = surface_custom(
+        dir.path(),
+        config(),
+        |o| {
+            kitty_options(o);
+            o.capabilities.colors = nsh_platform_tui::ColorDepth::Ansi256;
+        },
+        None,
+    );
+    draw_until(&mut view, &mut terminal, "codex");
+    let all: String = cells(&terminal).iter().flatten().cloned().collect();
+    assert!(all.contains('⬡'), "fallback glyph missing");
+    assert!(!all.contains('\u{10EEEE}'), "placeholder drawn without TrueColor");
 }
 
 #[test]

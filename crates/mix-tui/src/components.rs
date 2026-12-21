@@ -6,7 +6,7 @@
 //! borders, a focused border accent, one-line rows and generous padding —
 //! the same vocabulary lazygit and btop use.
 
-use nsh_core::element::{FontWeight, cell_size};
+use nsh_core::element::{AnyElement, FontWeight, cell_size};
 use nsh_core::prelude::*;
 
 /// A semantic color for a badge or a status dot.
@@ -76,7 +76,28 @@ pub fn panel(
     right: impl IntoElement,
     body: impl IntoElement,
 ) -> View {
-    let title = title.into();
+    panel_inner(None, title.into(), focused, right, body)
+}
+
+/// Like [`panel`], with an icon element between the focus marker and the
+/// title.
+pub fn panel_with_icon(
+    icon: impl IntoElement,
+    title: impl Into<String>,
+    focused: bool,
+    right: impl IntoElement,
+    body: impl IntoElement,
+) -> View {
+    panel_inner(Some(icon.into_element()), title.into(), focused, right, body)
+}
+
+fn panel_inner(
+    icon: Option<AnyElement>,
+    title: String,
+    focused: bool,
+    right: impl IntoElement,
+    body: impl IntoElement,
+) -> View {
     let border = move || {
         if focused {
             nsh_base::theme().primary
@@ -84,6 +105,45 @@ pub fn panel(
             nsh_base::theme().border
         }
     };
+    let mut header = view()
+        .flex_shrink_0()
+        .h(px(24.0))
+        .px_2()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            view()
+                .flex_shrink_0()
+                .w(px(3.0))
+                .h(px(11.0))
+                .rounded(px(2.0))
+                .bg(move || {
+                    if focused {
+                        nsh_base::theme().primary
+                    } else {
+                        nsh_base::theme().muted_foreground
+                    }
+                }),
+        );
+    if let Some(icon) = icon {
+        header = header.child(icon);
+    }
+    let header = header
+        .child(
+            text(title)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || {
+                    if focused {
+                        nsh_base::theme().foreground
+                    } else {
+                        nsh_base::theme().muted_foreground
+                    }
+                }),
+        )
+        .child(view().flex_1())
+        .child(right);
     view()
         .flex_col()
         .flex_grow(1.0)
@@ -95,43 +155,7 @@ pub fn panel(
         .border_color(border)
         .bg(nsh_base::theme().background)
         .overflow_hidden()
-        .child(
-            view()
-                .flex_shrink_0()
-                .h(px(24.0))
-                .px_2()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    view()
-                        .flex_shrink_0()
-                        .w(px(3.0))
-                        .h(px(11.0))
-                        .rounded(px(2.0))
-                        .bg(move || {
-                            if focused {
-                                nsh_base::theme().primary
-                            } else {
-                                nsh_base::theme().muted_foreground
-                            }
-                        }),
-                )
-                .child(
-                    text(title)
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || {
-                            if focused {
-                                nsh_base::theme().foreground
-                            } else {
-                                nsh_base::theme().muted_foreground
-                            }
-                        }),
-                )
-                .child(view().flex_1())
-                .child(right),
-        )
+        .child(header)
         .child(
             view()
                 .flex_shrink_0()

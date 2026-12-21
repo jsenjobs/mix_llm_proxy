@@ -201,16 +201,15 @@ fn list_view(ui: Rc<Ui>) -> impl IntoElement {
                     .gap_2()
                     .flex_1()
                     .min_w(px(0.0))
-                    .child(
-                        text(icon(selected_ref.kind))
-                            .w(px(14.0))
-                            .text_size(px(12.0))
-                            .text_color(if profile.status.is_http() {
-                                nsh_base::theme().primary
-                            } else {
-                                nsh_base::theme().muted_foreground
-                            }),
-                    )
+                    .child(crate::logos::harness_logo(
+                        selected_ref.kind,
+                        16.0,
+                        if profile.status.is_http() {
+                            nsh_base::theme().primary
+                        } else {
+                            nsh_base::theme().muted_foreground
+                        },
+                    ))
                     .child(
                         text(format!("{}/{}", selected_ref.kind.key(), selected_ref.name))
                             .text_size(px(12.0))
@@ -332,8 +331,9 @@ fn detail_panel(ui: Rc<Ui>) -> impl IntoElement {
             ],
         );
         body = body.child(view().flex_1()).child(empty(footer));
-        components::panel(
-            format!("{} Harness · {}", icon(selected.kind), selected.kind.key()),
+        components::panel_with_icon(
+            crate::logos::harness_logo(selected.kind, 16.0, nsh_base::theme().foreground),
+            format!("Harness · {}", selected.kind.key()),
             focused,
             badge(
                 profile.status.label().to_string(),

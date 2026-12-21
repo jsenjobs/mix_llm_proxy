@@ -13,6 +13,7 @@ pub mod format;
 pub mod harness_icons;
 pub mod keys;
 pub mod kit;
+pub mod logos;
 pub mod pages;
 pub mod state;
 pub mod terminal;
