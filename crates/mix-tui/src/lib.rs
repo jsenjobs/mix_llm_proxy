@@ -76,9 +76,10 @@ fn run_surface(gateway: Gateway) -> anyhow::Result<()> {
     view.load(App::Rust(Root::of::<app::App>().tokens(tokens)))?;
 
     let mut session = terminal::Session::enter()?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::BufWriter::new(
-        std::io::stdout(),
-    )))?;
+    let mut terminal = terminal_for(
+        &view,
+        CrosstermBackend::new(std::io::BufWriter::new(std::io::stdout())),
+    )?;
     let result = nsh_platform_tui::run_app(&mut terminal, &mut view, |timeout| {
         if quit.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(RunEvent::Exit);
@@ -96,4 +97,14 @@ fn run_surface(gateway: Gateway) -> anyhow::Result<()> {
     session.restore()?;
     gateway.stop();
     result.map_err(|error| anyhow::anyhow!(error.to_string()))
+}
+
+/// Wrap `backend` in nsh's measured backend, which emits the kitty graphics
+/// commands for image views (and OSC 8 links) ahead of a frame's Cells.
+/// Without it, image placeholders render with no transmission behind them.
+pub fn terminal_for<B: ratatui_core::backend::Backend>(
+    view: &AppView,
+    backend: B,
+) -> Result<Terminal<nsh_platform_tui::MeasuredBackend<B>>, B::Error> {
+    Terminal::new(view.measure_backend(backend))
 }

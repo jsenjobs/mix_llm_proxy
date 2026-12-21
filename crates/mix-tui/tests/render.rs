@@ -219,7 +219,7 @@ fn kitty_surface(
     Terminal<nsh_platform_tui::MeasuredBackend<TestBackend>>,
 ) {
     let (view, rx) = boot(dir, config(), kitty_options, None);
-    let terminal = Terminal::new(view.measure_backend(TestBackend::new(120, 40))).unwrap();
+    let terminal = mix_tui::terminal_for(&view, TestBackend::new(120, 40)).unwrap();
     (view, rx, terminal)
 }
 
@@ -453,8 +453,11 @@ fn kitty_overview_renders_logo_placeholders_without_wrapping() {
     let dir = tempfile::tempdir().unwrap();
     let (mut view, rx, mut terminal) = kitty_surface(dir.path());
     let rows = draw_measured_until(&mut view, &mut terminal, &rx, |rows| {
-        rows.iter().any(|r| r.contains("claude-desktop"))
-            && rows.iter().any(|r| r.contains('\u{10EEEE}'))
+        rows.iter()
+            .any(|r| r.contains("claude-desktop") && r.contains('\u{10EEEE}'))
+            && rows
+                .iter()
+                .any(|r| r.contains("codex") && r.contains('\u{10EEEE}'))
     });
     assert!(
         rows.concat().contains("\x1b_Ga=T,U=1,f=100"),
