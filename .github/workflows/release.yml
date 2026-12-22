@@ -83,7 +83,9 @@ jobs:
             archive: mix-llm-proxy-x86_64-apple-darwin.tar.gz
           - name: macos-arm64
             # Cross-compiled on the Intel runner: macos-15 arm64 runners
-            # have long queue times due to capacity constraints.
+            # have long queue times due to capacity constraints. Note that
+            # GitHub may cancel macOS jobs still queued after ~15 minutes
+            # when the runner pool is saturated; retry the release if so.
             os: macos-15-intel
             target: aarch64-apple-darwin
             archive: mix-llm-proxy-aarch64-apple-darwin.tar.gz
