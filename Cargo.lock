@@ -2630,8 +2630,6 @@ dependencies = [
 [[package]]
 name = "nsh-platform-tui"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "702fe35cbe8d20e1febd4b0c87ffe87e6a2c6fab6fcef15854e6034f5b4fe700"
 dependencies = [
  "base64 0.22.1",
  "crossbeam-channel",

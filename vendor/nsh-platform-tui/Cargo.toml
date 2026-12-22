@@ -1,0 +1,136 @@
+# Vendored copy of nsh-platform-tui 0.9.0 (Apache-2.0) with a local patch;
+# see README.vendor.md. Based on the crates.io package manifest.
+
+[package]
+edition = "2024"
+rust-version = "1.97"
+name = "nsh-platform-tui"
+version = "0.9.0"
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Native Shell surfaces embedded in a terminal grid."
+homepage = "https://nsh.dev"
+readme = "README.md"
+license = "Apache-2.0"
+repository = "https://github.com/longbridge/nsh"
+
+[features]
+default = [
+    "js",
+    "websocket",
+    "updater",
+    "net",
+    "svg",
+]
+dev = [
+    "js",
+    "websocket",
+    "updater",
+    "dep:nsh-dev",
+    "dep:nsh-testing",
+    "dep:serde_json",
+    "dep:ureq",
+    "net",
+]
+js = ["nsh-engine/js"]
+net = [
+    "nsh-engine/net",
+    "nsh-core/loader",
+]
+run-app = []
+svg = ["nsh-core/svg"]
+updater = ["nsh-engine/updater"]
+websocket = ["nsh-engine/websocket"]
+
+[lib]
+name = "nsh_platform_tui"
+path = "src/lib.rs"
+
+[dependencies.base64]
+version = "0.22"
+
+[dependencies.crossbeam-channel]
+version = "0.5"
+
+[dependencies.image]
+version = "0.25"
+features = [
+    "png",
+    "gif",
+    "jpeg",
+    "webp",
+]
+default-features = false
+
+[dependencies.log]
+version = "0.4"
+
+[dependencies.nsh-base]
+version = "0.9.0"
+features = [
+    "editor",
+    "emoji-picker",
+    "highlight",
+    "plot",
+    "rich-editor",
+    "term",
+]
+default-features = false
+
+[dependencies.nsh-core]
+version = "0.9.0"
+
+[dependencies.nsh-dev]
+version = "0.9.0"
+features = ["client"]
+optional = true
+
+[dependencies.nsh-engine]
+version = "0.9.0"
+default-features = false
+
+[dependencies.nsh-testing]
+version = "0.9.0"
+features = ["agent"]
+optional = true
+default-features = false
+
+[dependencies.ratatui-core]
+version = "0.1.2"
+features = [
+    "std",
+    "layout-cache",
+    "underline-color",
+]
+
+[dependencies.ratatui-widgets]
+version = "0.3.2"
+features = ["std"]
+default-features = false
+
+[dependencies.serde_json]
+version = "1"
+optional = true
+
+[dependencies.unicode-segmentation]
+version = "1.13"
+
+[dependencies.unicode-width]
+version = "0.2.2"
+
+[dependencies.ureq]
+version = "~3.5.2"
+features = [
+    "platform-verifier",
+    "socks-proxy",
+]
+optional = true
+
+[lints.rust]
+missing_docs = "warn"
+private_interfaces = "deny"
+unreachable_pub = "deny"

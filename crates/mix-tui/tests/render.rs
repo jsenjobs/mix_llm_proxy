@@ -530,6 +530,126 @@ fn kitty_harness_detail_and_editor_render_logo_placeholders() {
 }
 
 #[test]
+fn kitty_logo_pngs_keep_square_pixels_for_reported_cell_metrics() {
+    let _serial = lock();
+    for (reported, expected) in [((128, 128), (256, 256)), ((14, 32), (28, 28))] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut view, rx) = boot(
+            dir.path(),
+            config(),
+            |options| kitty_options_with_reported_cells(options, reported.0, reported.1),
+            None,
+        );
+        let mut terminal = mix_tui::terminal_for(&view, TestBackend::new(120, 40)).unwrap();
+        let rows = draw_measured_until(&mut view, &mut terminal, &rx, |rows| {
+            rows.iter()
+                .any(|r| r.contains("codex") && r.contains('\u{10EEEE}'))
+        });
+        assert_eq!(
+            transmitted_png_dims(&rows),
+            expected,
+            "reported cell pixels {reported:?}"
+        );
+    }
+}
+
+/// The first kitty transmission in a frame is a PNG; read its pixel size
+/// from the IHDR chunk, joining the base64 chunks of a multi-part upload.
+fn transmitted_png_dims(rows: &[String]) -> (u32, u32) {
+    use base64::Engine as _;
+    let all = rows.concat();
+    let mut rest = all.as_str();
+    let mut payload = String::new();
+    let mut seen = false;
+    while let Some(start) = rest.find("\x1b_G") {
+        let after = &rest[start + 3..];
+        let Some(end) = after.find("\x1b\\") else {
+            break;
+        };
+        let command = &after[..end];
+        rest = &after[end + 2..];
+        let Some((header, body)) = command.split_once(';') else {
+            continue;
+        };
+        if !seen {
+            if !header.contains("a=T,U=1") {
+                continue;
+            }
+            seen = true;
+        }
+        payload.push_str(body);
+        if header.split(',').any(|kv| kv == "m=0") {
+            break;
+        }
+    }
+    assert!(seen, "no kitty transmission command in frame");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .expect("base64 PNG payload");
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "payload is not a PNG");
+    let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
+    (width, height)
+}
+
+fn kitty_options_with_reported_cells(options: &mut AppOptions, width: i32, height: i32) {
+    options.capabilities.graphics = nsh_platform_tui::Graphics::KittyPlaceholders;
+    options.capabilities.colors = nsh_platform_tui::ColorDepth::TrueColor;
+    options.capabilities.cell_pixels = Some(nsh_core::Size::new(
+        nsh_core::geometry::DevicePixels(width),
+        nsh_core::geometry::DevicePixels(height),
+    ));
+    options.capabilities = mix_tui::terminal::surface_capabilities(options.capabilities.clone());
+}
+
+/// Draw until `done` holds, failing if any frame paints a half-block
+/// preview into the logo cells while the kitty image is still encoding.
+fn draw_measured_without_half_blocks(
+    view: &mut AppView,
+    terminal: &mut Terminal<nsh_platform_tui::MeasuredBackend<TestBackend>>,
+    rx: &crossbeam_channel::Receiver<()>,
+    label: &str,
+    done: impl Fn(&[String]) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .unwrap();
+        let rows = measured_rows(terminal);
+        if done(&rows) {
+            return;
+        }
+        for row in &rows {
+            assert!(
+                !row.contains('▀') && !row.contains('▄'),
+                "{label}: half-block logo preview drawn: {row:?}"
+            );
+        }
+        assert!(
+            rx.recv_deadline(deadline).is_ok(),
+            "{label}: timed out: {rows:#?}"
+        );
+    }
+}
+
+#[test]
+fn kitty_logo_cells_never_show_half_block_previews() {
+    let _serial = lock();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut view, rx, mut terminal) = kitty_surface(dir.path());
+    draw_measured_without_half_blocks(&mut view, &mut terminal, &rx, "initial", |rows| {
+        rows.iter()
+            .any(|r| r.contains("claude-desktop") && r.contains('\u{10EEEE}'))
+    });
+    press(&mut view, "4");
+    draw_measured_without_half_blocks(&mut view, &mut terminal, &rx, "re-entry", |rows| {
+        rows.iter()
+            .any(|r| r.contains("codex/default") && r.contains('\u{10EEEE}'))
+    });
+}
+
+#[test]
 fn kitty_capability_without_truecolor_falls_back_to_text_icons() {
     let _serial = lock();
     let dir = tempfile::tempdir().unwrap();

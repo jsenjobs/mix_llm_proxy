@@ -1,0 +1,7 @@
+# ld64 can only encode DWARF unwind offsets in its compact unwind table
+# while __eh_frame stays under 16 MiB. The debug binary of this workspace is
+# above that, so every macOS link printed an "ld: __eh_frame section too
+# large" warning. Fall back to regular DWARF unwinding (panics still unwind;
+# only unwind speed changes, and only while a panic is being handled).
+[target.'cfg(target_os = "macos")']
+rustflags = ["-C", "link-arg=-Wl,-no_compact_unwind"]

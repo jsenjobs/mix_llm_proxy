@@ -18,3 +18,8 @@ axum = "0.8"
 tracing = "0.1"
 serde_yaml = "0.9"
 toml_edit = "0.23"
+
+# Local patch: nsh-platform-tui paints a half-block preview in the cells of a
+# kitty image before its placeholders are encoded; see the vendored README.
+[patch.crates-io]
+nsh-platform-tui = { path = "vendor/nsh-platform-tui" }

@@ -147,6 +147,21 @@ pub fn capabilities() -> TerminalCapabilities {
 pub fn surface_capabilities(mut capabilities: TerminalCapabilities) -> TerminalCapabilities {
     capabilities.background_color = None;
     capabilities.foreground_color = None;
+    // nsh lays images out in logical 8×16pt cells but renders them into
+    // `cols * cell_width` × `rows * cell_height` pixels, scaling x and y
+    // independently. A terminal whose reported cells have another aspect
+    // (Rex on a phone reported 128×128) therefore stretches every logo.
+    // Normalize to the logical 1:2 cell aspect, keeping the reported width
+    // for resolution; the terminal then fits the undistorted picture into
+    // its real cell grid.
+    capabilities.cell_pixels = capabilities.cell_pixels.and_then(|size| {
+        (size.width.0 > 0).then(|| {
+            nsh_core::Size::new(
+                size.width,
+                nsh_core::geometry::DevicePixels(size.width.0.saturating_mul(2)),
+            )
+        })
+    });
     capabilities
 }
 
@@ -471,6 +486,23 @@ mod tests {
         assert_eq!(stripped.colors, ColorDepth::TrueColor);
         assert_eq!(stripped.background_color, None);
         assert_eq!(stripped.foreground_color, None);
+    }
+
+    #[test]
+    fn surface_capabilities_normalizes_cell_pixels_to_the_point_aspect() {
+        let cell_pixels = |width, height| {
+            let mut caps = TerminalCapabilities::default();
+            caps.cell_pixels = Some(nsh_core::Size::new(
+                nsh_core::geometry::DevicePixels(width),
+                nsh_core::geometry::DevicePixels(height),
+            ));
+            surface_capabilities(caps).cell_pixels
+        };
+        let square = cell_pixels(128, 128).unwrap();
+        assert_eq!((square.width.0, square.height.0), (128, 256));
+        let rex = cell_pixels(14, 32).unwrap();
+        assert_eq!((rex.width.0, rex.height.0), (14, 28));
+        assert!(cell_pixels(0, 0).is_none());
     }
 
     #[test]
