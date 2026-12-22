@@ -27,7 +27,7 @@ if git fetch --quiet origin apt-repo 2>/dev/null; then
   git checkout --quiet -B apt-repo FETCH_HEAD
 else
   git checkout --quiet --orphan apt-repo
-  git rm -rq --ignore-unmatch .
+  git rm -rfq --ignore-unmatch .
 fi
 
 find "$deb_dir" -type f -name '*.deb' -exec cp {} . \;
