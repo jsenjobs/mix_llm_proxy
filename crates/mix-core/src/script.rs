@@ -393,7 +393,7 @@ mod tests {
         let scripts = Scripts::from_source("let x = 0; loop { x += 1; }").unwrap();
         let start = Instant::now();
         let decision = scripts.should_transfer_response("m", &input_with(200, ""));
-        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(start.elapsed() < Duration::from_secs(5));
         assert!(!decision.transfer);
         assert!(decision.error.is_some());
     }

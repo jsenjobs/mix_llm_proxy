@@ -91,18 +91,6 @@ jobs:
             os: windows-11-arm
             target: aarch64-pc-windows-msvc
             archive: mix-llm-proxy-aarch64-pc-windows-msvc.zip
-          - name: macos-x64
-            os: macos-15-intel
-            target: x86_64-apple-darwin
-            archive: mix-llm-proxy-x86_64-apple-darwin.tar.gz
-          - name: macos-arm64
-            # Cross-compiled on the Intel runner: macos-15 arm64 runners
-            # have long queue times due to capacity constraints. Note that
-            # GitHub may cancel macOS jobs still queued after ~15 minutes
-            # when the runner pool is saturated; retry the release if so.
-            os: macos-15-intel
-            target: aarch64-apple-darwin
-            archive: mix-llm-proxy-aarch64-apple-darwin.tar.gz
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -166,9 +154,50 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  build-macos:
+    name: Build macos-universal
+    needs: test
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Reuse the x86_64 macOS target cache when available. The Intel
+          # runner is used for both macOS targets to avoid the long (and
+          # sometimes cancelled) arm64 runner queue.
+          key: macos-x64-macos-15-intel
+
+      - name: Build macOS release binaries
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target x86_64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin
+
+      - name: Package macOS archives
+        run: |
+          set -euo pipefail
+          mkdir -p package dist
+          cp target/x86_64-apple-darwin/release/mix-llm-proxy package/mix-llm-proxy
+          tar -czf dist/mix-llm-proxy-x86_64-apple-darwin.tar.gz -C package mix-llm-proxy
+          cp target/aarch64-apple-darwin/release/mix-llm-proxy package/mix-llm-proxy
+          tar -czf dist/mix-llm-proxy-aarch64-apple-darwin.tar.gz -C package mix-llm-proxy
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/*
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     outputs:
       arm_sha: ${{ steps.checksum.outputs.arm_sha }}

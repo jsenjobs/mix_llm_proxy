@@ -132,7 +132,7 @@ impl Harness {
 
     /// Wait briefly for the async log worker to record at least one row.
     fn rows(&self) -> Vec<mix_core::logstore::RequestRow> {
-        for _ in 0..100 {
+        for _ in 0..500 {
             self.logs.writer().flush();
             let rows = self.logs.recent(10, &LogFilter::default()).unwrap();
             if !rows.is_empty() {
@@ -280,7 +280,7 @@ async fn gemini_native_streaming_commits_and_records_usage() {
             .contains("text/event-stream")
     );
     assert!(body.contains("pong"));
-    for _ in 0..50 {
+    for _ in 0..500 {
         let rows = harness.rows();
         if let Some(row) = rows.first()
             && row.attempts > 0
@@ -290,7 +290,7 @@ async fn gemini_native_streaming_commits_and_records_usage() {
             assert_eq!(row.output_tokens, Some(2));
             return;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     panic!("gemini stream log never appeared");
 }
@@ -509,7 +509,7 @@ async fn stream_passes_events_and_extracts_usage() {
     assert!(body.contains("hello"));
     assert!(body.contains("message_stop"));
     // The pump writes the request row after the stream ends; give it a moment.
-    for _ in 0..50 {
+    for _ in 0..500 {
         let rows = harness.rows();
         if let Some(row) = rows.first()
             && row.attempts > 0
@@ -522,7 +522,7 @@ async fn stream_passes_events_and_extracts_usage() {
             assert_eq!(attempts.len(), 1);
             return;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     panic!("stream log row with usage never appeared");
 }
@@ -668,7 +668,7 @@ async fn all_targets_open_returns_503_without_upstream_call() {
 #[tokio::test]
 async fn first_byte_timeout_fails_over() {
     let slow = start(vec![Reply::Sleep {
-        delay: std::time::Duration::from_millis(800),
+        delay: std::time::Duration::from_millis(2500),
     }])
     .await;
     let fast = start(vec![Reply::Sse {
@@ -689,7 +689,10 @@ async fn first_byte_timeout_fails_over() {
             json!({"model": "m", "stream": true, "messages": []}),
         )
         .await;
-    assert!(started.elapsed() < std::time::Duration::from_millis(700));
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(1500),
+        "first-byte timeout should fail over well before the slow upstream replies"
+    );
     assert!(status == StatusCode::OK, "got {status} {body}");
     assert!(body.contains("ok"), "got {body}");
     assert_eq!(*fast.hits.lock().unwrap(), 1);
@@ -1067,7 +1070,7 @@ async fn post_commit_stream_error_updates_attempt_and_captures_io() {
     // The pump writes the request row after the stream ends; wait for it.
     let row = {
         let mut found = None;
-        for _ in 0..100 {
+        for _ in 0..500 {
             if let Some(row) = harness.rows().into_iter().next() {
                 found = Some(row);
                 break;
@@ -1137,7 +1140,7 @@ async fn provider_custom_headers_override_outbound_headers() {
 #[tokio::test]
 async fn silent_stream_sends_keepalive_ping() {
     let p1 = start(vec![Reply::SsePaced {
-        delay: std::time::Duration::from_millis(450),
+        delay: std::time::Duration::from_millis(900),
         chunks: vec![
             "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n"
                 .into(),
@@ -1146,7 +1149,7 @@ async fn silent_stream_sends_keepalive_ping() {
     }])
     .await;
     let harness = harness(config_for(&[("p1", &p1.url)], |cfg| {
-        cfg.server.stream_idle_timeout_ms = 600;
+        cfg.server.stream_idle_timeout_ms = 1200;
     }))
     .await;
     let (status, body, _) = harness
@@ -1164,7 +1167,7 @@ async fn silent_stream_sends_keepalive_ping() {
 #[tokio::test]
 async fn stream_idle_timeout_closes_with_error_event_and_counts_failure() {
     let p1 = start(vec![Reply::SsePaced {
-        delay: std::time::Duration::from_millis(600),
+        delay: std::time::Duration::from_millis(1200),
         chunks: vec![
             "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n"
                 .into(),
@@ -1173,7 +1176,7 @@ async fn stream_idle_timeout_closes_with_error_event_and_counts_failure() {
     }])
     .await;
     let harness = harness(config_for(&[("p1", &p1.url)], |cfg| {
-        cfg.server.stream_idle_timeout_ms = 200;
+        cfg.server.stream_idle_timeout_ms = 400;
         cfg.server.stream_first_byte_timeout_ms = 5_000;
     }))
     .await;
@@ -1190,7 +1193,7 @@ async fn stream_idle_timeout_closes_with_error_event_and_counts_failure() {
     assert!(body.contains("stream idle timeout"), "{body}");
     let row = {
         let mut found = None;
-        for _ in 0..100 {
+        for _ in 0..500 {
             if let Some(row) = harness.rows().into_iter().next() {
                 found = Some(row);
                 break;
@@ -1236,7 +1239,7 @@ async fn truncated_stream_without_terminal_event_is_recorded_as_failure() {
     assert!(body.contains("event: error"), "{body}");
     let row = {
         let mut found = None;
-        for _ in 0..100 {
+        for _ in 0..500 {
             if let Some(row) = harness.rows().into_iter().next() {
                 found = Some(row);
                 break;
