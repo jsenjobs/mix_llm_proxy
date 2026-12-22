@@ -46,10 +46,24 @@ jobs:
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          lines = Path("test-output.log").read_text(errors="replace").splitlines()[-200:]
-          for line in lines:
-              safe = line.replace("%", "%25").replace("\r", "%0D")
-              print(f"::error::{safe}")
+
+          lines = Path("test-output.log").read_text(errors="replace").splitlines()
+          out = []
+          for i, line in enumerate(lines):
+              if (
+                  "FAILED" in line
+                  or line.strip() == "failures:"
+                  or "panicked at" in line
+                  or line.startswith("---- ")
+              ):
+                  out.extend(lines[max(0, i - 2):i + 25])
+          if not out:
+              out = lines[-120:]
+          # Emit one annotation so the 10-annotation limit does not hide the
+          # actual failing test.
+          message = "\n".join(out)[-6000:]
+          safe = message.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+          print(f"::error::{safe}")
           PY
 
   build:
