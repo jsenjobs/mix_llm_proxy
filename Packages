@@ -1,0 +1,32 @@
+Package: mix-llm-proxy
+Version: 0.1.14
+Architecture: amd64
+Maintainer: jsenjobs <jsenjobs@users.noreply.github.com>
+Installed-Size: 82840
+Depends: libc6 (>= 2.35), libgcc-s1
+Section: utils
+Priority: optional
+Homepage: https://github.com/jsenjobs/mix_llm_proxy
+Filename: ./mix-llm-proxy_0.1.14_amd64.deb
+Size: 21307496
+MD5sum: 0d8035c9dbcb9f6b20873ad2079605a9
+SHA1: 122d547cb67875b2f2e6b793498927cf29e911dc
+SHA256: 915c9d0dbfc65b4a2035a7933b6d9345e687b1dc1cf208417809b177a47447da
+Description: Unified local LLM gateway with failover and terminal UI
+
+Package: mix-llm-proxy
+Version: 0.1.14
+Architecture: arm64
+Maintainer: jsenjobs <jsenjobs@users.noreply.github.com>
+Installed-Size: 79828
+Depends: libc6 (>= 2.35), libgcc-s1
+Section: utils
+Priority: optional
+Homepage: https://github.com/jsenjobs/mix_llm_proxy
+Filename: ./mix-llm-proxy_0.1.14_arm64.deb
+Size: 20912340
+MD5sum: d9afe9d6be1bfca87b6fad0e8d7f3d73
+SHA1: c9b027c2b5c100047f1a4ee636f968ca4c4b8d35
+SHA256: 363a068c568c606772c82bad23734f6949c6acf7896ef837495d5f0d98d04439
+Description: Unified local LLM gateway with failover and terminal UI
+
