@@ -1,13 +1,19 @@
-//! Gemini CLI takeover through `~/.gemini/.env`: point the native Gemini
-//! endpoint at the gateway and select one exposed mapped model.
+//! Gemini CLI takeover through `~/.gemini/.env` and `~/.gemini/settings.json`:
+//! point the native Gemini endpoint at the gateway and select one exposed
+//! mapped model. Gemini CLI only accepts the gateway overrides when the
+//! selected auth type is `gemini-api-key`, so the settings file is managed too.
 
 use std::collections::BTreeMap;
+
+use serde_json::{Map, Value};
 
 use super::{
     AgentKind, TakeoverError, TakeoverPaths, TakeoverStatus, backup, gateway_profile_base,
     inbound_token, mapped_context_window, read_to_string, takeover_config, write_atomic,
 };
 use crate::config::Config;
+
+const AUTH_TYPE: &str = "gemini-api-key";
 
 const BASE_KEY: &str = "GOOGLE_GEMINI_BASE_URL";
 const API_KEY: &str = "GEMINI_API_KEY";
@@ -64,15 +70,55 @@ fn set_env(content: &str, values: &[(&str, &str)]) -> String {
     output.join("\n") + "\n"
 }
 
+fn default_model<'a>(profile: &'a crate::config::AgentConfig) -> Option<&'a String> {
+    profile
+        .roles
+        .get("default")
+        .or_else(|| profile.mapped_models.first())
+}
+
+fn managed_settings(original: &str) -> Result<String, TakeoverError> {
+    let mut document: Value = if original.trim().is_empty() {
+        Value::Object(Map::new())
+    } else {
+        serde_json::from_str(original).map_err(|e| TakeoverError::Json(e.to_string()))?
+    };
+    let root = document
+        .as_object_mut()
+        .ok_or_else(|| TakeoverError::Json("settings.json root is not an object".into()))?;
+    let security = root
+        .entry("security")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let security = security
+        .as_object_mut()
+        .ok_or_else(|| TakeoverError::Json("security is not an object".into()))?;
+    let auth = security
+        .entry("auth")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let auth = auth
+        .as_object_mut()
+        .ok_or_else(|| TakeoverError::Json("security.auth is not an object".into()))?;
+    auth.insert("selectedType".into(), Value::String(AUTH_TYPE.into()));
+    serde_json::to_string_pretty(&document).map_err(|e| TakeoverError::Json(e.to_string()))
+}
+
+fn settings_auth_type(paths: &TakeoverPaths) -> Option<String> {
+    let text = read_to_string(&paths.gemini_settings()).ok().flatten()?;
+    let document: Value = serde_json::from_str(&text).ok()?;
+    document
+        .get("security")?
+        .get("auth")?
+        .get("selectedType")?
+        .as_str()
+        .map(str::to_string)
+}
+
 pub fn apply(paths: &TakeoverPaths, config: &Config) -> Result<(), TakeoverError> {
     let profile = takeover_config(config, AgentKind::Gemini)?;
     let path = paths.gemini_env();
     let original = read_to_string(&path)?.unwrap_or_default();
     let base = gateway_profile_base(config, AgentKind::Gemini, &profile.name);
-    let model = profile
-        .roles
-        .get("default")
-        .or_else(|| profile.mapped_models.first())
+    let model = default_model(profile)
         .ok_or_else(|| TakeoverError::Conflict("gemini has no mapped model".into()))?;
     let window = mapped_context_window(config, model).to_string();
     let token = inbound_token(config);
@@ -85,32 +131,58 @@ pub fn apply(paths: &TakeoverPaths, config: &Config) -> Result<(), TakeoverError
             (WINDOW_KEY, window.as_str()),
         ],
     );
-    if managed == original {
-        return Ok(());
+    if managed != original {
+        backup::save(&paths.state, "gemini", &path)?;
+        write_atomic(&path, &managed)?;
     }
-    backup::save(&paths.state, "gemini", &path)?;
-    write_atomic(&path, &managed)?;
+
+    let settings_path = paths.gemini_settings();
+    let settings_original = read_to_string(&settings_path)?.unwrap_or_default();
+    let settings_managed = managed_settings(&settings_original)?;
+    if settings_managed != settings_original {
+        backup::save(&paths.state, "gemini", &settings_path)?;
+        write_atomic(&settings_path, &settings_managed)?;
+    }
     Ok(())
 }
 
 pub fn revert(paths: &TakeoverPaths) -> Result<(), TakeoverError> {
     let path = paths.gemini_env();
-    if backup::restore(&paths.state, "gemini", &path)? {
-        return Ok(());
+    if !backup::restore(&paths.state, "gemini", &path)? {
+        if let Some(original) = read_to_string(&path)? {
+            let mut values = parse_env(&original);
+            for key in [BASE_KEY, API_KEY, MODEL_KEY, WINDOW_KEY] {
+                values.remove(key);
+            }
+            let content = values
+                .into_iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            write_atomic(&path, &(content + "\n"))?;
+        }
     }
-    let Some(original) = read_to_string(&path)? else {
-        return Ok(());
-    };
-    let mut values = parse_env(&original);
-    for key in [BASE_KEY, API_KEY, MODEL_KEY] {
-        values.remove(key);
+
+    let settings_path = paths.gemini_settings();
+    if !backup::restore(&paths.state, "gemini", &settings_path)? {
+        if let Some(original) = read_to_string(&settings_path)? {
+            let mut document: Value =
+                serde_json::from_str(&original).map_err(|e| TakeoverError::Json(e.to_string()))?;
+            if let Some(auth) = document
+                .get_mut("security")
+                .and_then(|security| security.get_mut("auth"))
+                .and_then(Value::as_object_mut)
+                && auth.get("selectedType").and_then(Value::as_str) == Some(AUTH_TYPE)
+            {
+                auth.remove("selectedType");
+            }
+            write_atomic(
+                &settings_path,
+                &serde_json::to_string_pretty(&document)
+                    .map_err(|e| TakeoverError::Json(e.to_string()))?,
+            )?;
+        }
     }
-    let content = values
-        .into_iter()
-        .map(|(key, value)| format!("{key}={value}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    write_atomic(&path, &(content + "\n"))?;
     Ok(())
 }
 
@@ -124,17 +196,18 @@ pub fn status(paths: &TakeoverPaths, config: &Config) -> TakeoverStatus {
         return TakeoverStatus::PendingApply;
     };
     let expected_base = gateway_profile_base(config, AgentKind::Gemini, &profile.name);
-    let expected_model = profile
-        .roles
-        .get("default")
-        .or_else(|| profile.mapped_models.first());
-    let matches = values.get(BASE_KEY).map(String::as_str) == Some(expected_base.as_str())
+    let expected_model = default_model(profile);
+    let env_matches = values.get(BASE_KEY).map(String::as_str) == Some(expected_base.as_str())
         && values.get(API_KEY).map(String::as_str) == Some(inbound_token(config).as_str())
         && expected_model
             .is_none_or(|model| values.get(MODEL_KEY).map(String::as_str) == Some(model.as_str()));
-    if matches {
+    let settings_match = settings_auth_type(paths).as_deref() == Some(AUTH_TYPE);
+    if env_matches && settings_match {
         TakeoverStatus::Applied
-    } else if values.contains_key(BASE_KEY) || values.contains_key(API_KEY) {
+    } else if values.contains_key(BASE_KEY)
+        || values.contains_key(API_KEY)
+        || settings_auth_type(paths).is_some()
+    {
         TakeoverStatus::Drifted
     } else {
         TakeoverStatus::PendingApply

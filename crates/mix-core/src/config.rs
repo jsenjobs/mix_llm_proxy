@@ -524,7 +524,7 @@ impl Config {
         } else if let Ok(data) = std::env::var("XDG_DATA_HOME") {
             return PathBuf::from(data).join("mix-llm-proxy");
         }
-        let user_home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        let user_home = user_home_dir();
         PathBuf::from(user_home)
             .join(".local")
             .join("share")
@@ -1106,4 +1106,21 @@ default = "deepseek-v4.1-flash"
             assert_eq!(configs.configs[0].status, HarnessStatus::Off);
         }
     }
+}
+
+/// The user's home directory: `HOME` on Unix, `USERPROFILE` on Windows.
+pub fn user_home_dir() -> String {
+    let vars: &[&str] = if cfg!(target_os = "windows") {
+        &["USERPROFILE", "HOME"]
+    } else {
+        &["HOME", "USERPROFILE"]
+    };
+    for name in vars {
+        if let Ok(value) = std::env::var(name)
+            && !value.is_empty()
+        {
+            return value;
+        }
+    }
+    ".".into()
 }

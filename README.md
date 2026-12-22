@@ -21,15 +21,41 @@ cargo build --release
 
 要求 Rust 1.97+（nsh 0.5 的下限）。
 
-## 安装（macOS Apple Silicon / Homebrew）
+## 安装（macOS / Linux / Windows）
 
-推送 `v*.*.*` 标签会触发 `.github/workflows/release.yml`：先运行完整 workspace 测试，再构建 `aarch64-apple-darwin` 发布二进制、创建 GitHub Release，并用 `scripts/publish-homebrew.sh` 更新 Homebrew tap 中的 `Formula/mix-llm-proxy.rb`。目前只发布 Apple Silicon（arm64）版本，不支持 Intel macOS。
+推送 `v*.*.*` 标签会触发 `.github/workflows/release.yml`：先运行完整 workspace 测试，再为 Linux（x86_64 / arm64）、Windows（x86_64 / arm64）和 macOS（x86_64 / arm64）构建发布包（`.tar.gz`、`.zip`、Debian `.deb` 与 Scoop manifest）、创建带 `SHA256SUMS.txt` 的 GitHub Release，并发布到各平台包管理器：
 
-安装：
+- Homebrew：`scripts/publish-homebrew.sh` 更新 Homebrew tap 中的 `Formula/mix-llm-proxy.rb`（同时支持 Apple Silicon 与 Intel macOS）。
+- APT：`scripts/publish-apt-repo.sh` 把 amd64/arm64 的 `.deb` 发布到本仓库的 `apt-repo` 分支（flat APT 仓库）。
+- Scoop：Release 中附带可直接安装的 `mix-llm-proxy.json` manifest。
+
+### macOS（Homebrew）
 
 ```bash
 brew tap jsenjobs/tap
 brew install mix-llm-proxy
+```
+
+### Linux（Debian / Ubuntu，apt）
+
+直接安装 Release 中的 `.deb`：
+
+```bash
+sudo apt install ./mix-llm-proxy_<version>_<amd64|arm64>.deb
+```
+
+或添加 APT 仓库（flat 仓库未签名，使用 `trusted=yes`）：
+
+```bash
+echo 'deb [trusted=yes] https://raw.githubusercontent.com/jsenjobs/mix_llm_proxy/apt-repo ./' | sudo tee /etc/apt/sources.list.d/mix-llm-proxy.list
+sudo apt-get update
+sudo apt-get install mix-llm-proxy
+```
+
+### Windows（Scoop）
+
+```powershell
+scoop install https://github.com/jsenjobs/mix_llm_proxy/releases/latest/download/mix-llm-proxy.json
 ```
 
 发版：

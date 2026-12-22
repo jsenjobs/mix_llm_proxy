@@ -1,4 +1,5 @@
-//! GitHub Copilot CLI additive `providers.json` BYOK registry.
+//! GitHub Copilot CLI additive `providers.json` BYOK registry plus
+//! `settings.json` selecting the managed provider/model pair by default.
 
 use serde_json::{Map, Value};
 
@@ -23,6 +24,35 @@ fn route_models(config: &Config, profile: &AgentConfig) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+fn default_model<'a>(profile: &'a AgentConfig) -> Option<&'a String> {
+    profile
+        .roles
+        .get("default")
+        .or_else(|| profile.mapped_models.first())
+}
+
+fn managed_settings(original: &str, model: &str) -> Result<String, TakeoverError> {
+    let mut document: Value = if original.trim().is_empty() {
+        Value::Object(Map::new())
+    } else {
+        serde_json::from_str(original).map_err(|e| TakeoverError::Json(e.to_string()))?
+    };
+    let root = document
+        .as_object_mut()
+        .ok_or_else(|| TakeoverError::Json("settings.json root is not an object".into()))?;
+    root.insert(
+        "model".into(),
+        Value::String(format!("{ROUTE_NAME}/{model}")),
+    );
+    serde_json::to_string_pretty(&document).map_err(|e| TakeoverError::Json(e.to_string()))
+}
+
+fn settings_model(paths: &TakeoverPaths) -> Option<String> {
+    let text = read_to_string(&paths.copilot_settings()).ok().flatten()?;
+    let document: Value = serde_json::from_str(&text).ok()?;
+    document.get("model")?.as_str().map(str::to_string)
 }
 
 fn managed_document(original: &str, config: &Config) -> Result<String, TakeoverError> {
@@ -62,37 +92,73 @@ fn managed_document(original: &str, config: &Config) -> Result<String, TakeoverE
 }
 
 pub fn apply(paths: &TakeoverPaths, config: &Config) -> Result<(), TakeoverError> {
+    let profile = takeover_config(config, AgentKind::Copilot)?;
+    let model = default_model(profile)
+        .ok_or_else(|| TakeoverError::Conflict("copilot has no mapped model".into()))?
+        .clone();
     let path = paths.copilot_providers();
     let original = read_to_string(&path)?.unwrap_or_default();
     let managed = managed_document(&original, config)?;
-    if managed == original {
-        return Ok(());
+    if managed != original {
+        backup::save(&paths.state, "copilot", &path)?;
+        write_atomic(&path, &managed)?;
     }
-    backup::save(&paths.state, "copilot", &path)?;
-    write_atomic(&path, &managed)?;
+
+    let settings_path = paths.copilot_settings();
+    let settings_original = read_to_string(&settings_path)?.unwrap_or_default();
+    let settings_managed = managed_settings(&settings_original, &model)?;
+    if settings_managed != settings_original {
+        backup::save(&paths.state, "copilot", &settings_path)?;
+        write_atomic(&settings_path, &settings_managed)?;
+    }
     Ok(())
 }
 
 pub fn revert(paths: &TakeoverPaths) -> Result<(), TakeoverError> {
     let path = paths.copilot_providers();
-    if backup::restore(&paths.state, "copilot", &path)? {
-        return Ok(());
+    if !backup::restore(&paths.state, "copilot", &path)? {
+        if let Some(original) = read_to_string(&path)? {
+            let mut document: Value =
+                serde_json::from_str(&original).map_err(|e| TakeoverError::Json(e.to_string()))?;
+            if let Some(providers) = document.get_mut("providers").and_then(Value::as_array_mut) {
+                providers
+                    .retain(|entry| entry.get("name").and_then(Value::as_str) != Some(ROUTE_NAME));
+            }
+            if let Some(models) = document.get_mut("models").and_then(Value::as_array_mut) {
+                models.retain(|entry| {
+                    entry.get("provider").and_then(Value::as_str) != Some(ROUTE_NAME)
+                });
+            }
+            write_atomic(
+                &path,
+                &serde_json::to_string_pretty(&document)
+                    .map_err(|e| TakeoverError::Json(e.to_string()))?,
+            )?;
+        }
     }
-    let Some(original) = read_to_string(&path)? else {
-        return Ok(());
-    };
-    let mut document: Value =
-        serde_json::from_str(&original).map_err(|e| TakeoverError::Json(e.to_string()))?;
-    if let Some(providers) = document.get_mut("providers").and_then(Value::as_array_mut) {
-        providers.retain(|entry| entry.get("name").and_then(Value::as_str) != Some(ROUTE_NAME));
+
+    let settings_path = paths.copilot_settings();
+    if !backup::restore(&paths.state, "copilot", &settings_path)? {
+        if let Some(original) = read_to_string(&settings_path)? {
+            let mut document: Value =
+                serde_json::from_str(&original).map_err(|e| TakeoverError::Json(e.to_string()))?;
+            if let Some(root) = document.as_object_mut() {
+                let ours = root
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .is_some_and(|model| model.starts_with(&format!("{ROUTE_NAME}/")));
+                if ours {
+                    root.remove("model");
+                }
+            }
+            write_atomic(
+                &settings_path,
+                &serde_json::to_string_pretty(&document)
+                    .map_err(|e| TakeoverError::Json(e.to_string()))?,
+            )?;
+        }
     }
-    if let Some(models) = document.get_mut("models").and_then(Value::as_array_mut) {
-        models.retain(|entry| entry.get("provider").and_then(Value::as_str) != Some(ROUTE_NAME));
-    }
-    write_atomic(
-        &path,
-        &serde_json::to_string_pretty(&document).map_err(|e| TakeoverError::Json(e.to_string()))?,
-    )
+    Ok(())
 }
 
 pub fn status(paths: &TakeoverPaths, config: &Config) -> TakeoverStatus {
@@ -121,7 +187,11 @@ pub fn status(paths: &TakeoverPaths, config: &Config) -> TakeoverStatus {
         "{}/v1",
         gateway_profile_base(config, AgentKind::Copilot, &profile.name)
     );
-    if provider.get("baseUrl").and_then(Value::as_str) == Some(expected.as_str()) {
+    let expected_model = default_model(profile).map(|model| format!("{ROUTE_NAME}/{model}"));
+    let model_matches = expected_model
+        .as_deref()
+        .is_none_or(|expected_model| settings_model(paths).as_deref() == Some(expected_model));
+    if model_matches && provider.get("baseUrl").and_then(Value::as_str) == Some(expected.as_str()) {
         TakeoverStatus::Applied
     } else {
         TakeoverStatus::Drifted

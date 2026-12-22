@@ -6,6 +6,7 @@
 #   REPOSITORY      source repo, e.g. owner/mix_llm_proxy
 #   TAG             release tag, e.g. v0.1.0
 #   ARM_SHA         sha256 of mix-llm-proxy-aarch64-apple-darwin.tar.gz
+#   INTEL_SHA       sha256 of mix-llm-proxy-x86_64-apple-darwin.tar.gz
 # Optional:
 #   TAP_REPOSITORY  defaults to <owner>/homebrew-tap
 #   VERSION         defaults to TAG without a leading "v"
@@ -18,6 +19,7 @@ REPOSITORY="${REPOSITORY:?REPOSITORY is required (owner/repo)}"
 TAG="${TAG:?TAG is required (e.g. v0.1.0)}"
 VERSION="${VERSION:-${TAG#v}}"
 ARM_SHA="${ARM_SHA:?ARM_SHA is required}"
+INTEL_SHA="${INTEL_SHA:?INTEL_SHA is required}"
 TAP_REPOSITORY="${TAP_REPOSITORY:-${REPOSITORY%%/*}/homebrew-tap}"
 
 if [ -z "${TAP_TOKEN:-}" ]; then
@@ -32,11 +34,15 @@ if ! [[ "$ARM_SHA" =~ ^[0-9a-f]{64}$ ]]; then
   echo "ARM_SHA must be a 64-character lowercase sha256: $ARM_SHA" >&2
   exit 1
 fi
+if ! [[ "$INTEL_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "INTEL_SHA must be a 64-character lowercase sha256: $INTEL_SHA" >&2
+  exit 1
+fi
 
 workdir="$(mktemp -d)"
 trap 'rm -rf "$workdir"' EXIT
 
-"${script_dir}/render-homebrew-formula.sh" "$REPOSITORY" "$TAG" "$VERSION" "$ARM_SHA" \
+"${script_dir}/render-homebrew-formula.sh" "$REPOSITORY" "$TAG" "$VERSION" "$ARM_SHA" "$INTEL_SHA" \
   > "$workdir/mix-llm-proxy.rb"
 
 tap_url="${TAP_URL:-https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPOSITORY}.git}"

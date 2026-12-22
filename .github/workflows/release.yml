@@ -9,9 +9,9 @@ permissions:
   contents: write
 
 jobs:
-  macos:
-    name: Test and build macOS (arm64)
-    runs-on: macos-15
+  test:
+    name: Workspace tests
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -29,53 +29,143 @@ jobs:
           fi
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: macos-arm64
+          key: ubuntu-test
 
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+  build:
+    name: Build ${{ matrix.name }}
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive: mix-llm-proxy-x86_64-unknown-linux-gnu.tar.gz
+            deb_arch: amd64
+          - name: linux-arm64
+            os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: mix-llm-proxy-aarch64-unknown-linux-gnu.tar.gz
+            deb_arch: arm64
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: mix-llm-proxy-x86_64-pc-windows-msvc.zip
+          - name: windows-arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            archive: mix-llm-proxy-aarch64-pc-windows-msvc.zip
+          - name: macos-x64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: mix-llm-proxy-x86_64-apple-darwin.tar.gz
+          - name: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            archive: mix-llm-proxy-aarch64-apple-darwin.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
       - name: Build release binary
         env:
           MACOSX_DEPLOYMENT_TARGET: "12.0"
-        run: cargo build --release --locked --target aarch64-apple-darwin
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Package macOS arm64 archive
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
         run: |
           set -euo pipefail
           mkdir -p package dist
-          cp target/aarch64-apple-darwin/release/mix-llm-proxy package/mix-llm-proxy
-          tar -czf dist/mix-llm-proxy-aarch64-apple-darwin.tar.gz -C package mix-llm-proxy
+          cp "target/${{ matrix.target }}/release/mix-llm-proxy" package/mix-llm-proxy
+          tar -czf "dist/${{ matrix.archive }}" -C package mix-llm-proxy
+
+      - name: Package Debian archive
+        if: runner.os == 'Linux'
+        env:
+          DEB_ARCH: ${{ matrix.deb_arch }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/mix-llm-proxy/Cargo.toml | head -n 1)
+          mkdir -p deb/DEBIAN deb/usr/bin
+          install -m 0755 "target/${{ matrix.target }}/release/mix-llm-proxy" deb/usr/bin/mix-llm-proxy
+          installed_size=$(du -sk deb/usr | cut -f1)
+          cat > deb/DEBIAN/control <<EOF
+          Package: mix-llm-proxy
+          Version: ${version}
+          Architecture: ${DEB_ARCH}
+          Maintainer: jsenjobs <jsenjobs@users.noreply.github.com>
+          Installed-Size: ${installed_size}
+          Depends: libc6 (>= 2.35), libgcc-s1
+          Section: utils
+          Priority: optional
+          Homepage: https://github.com/${GITHUB_REPOSITORY}
+          Description: Unified local LLM gateway with failover and terminal UI
+          EOF
+          dpkg-deb --build --root-owner-group deb "dist/mix-llm-proxy_${version}_${DEB_ARCH}.deb"
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path package, dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/mix-llm-proxy.exe" "package/mix-llm-proxy.exe"
+          Compress-Archive -Path "package/mix-llm-proxy.exe" -DestinationPath "dist/${{ matrix.archive }}" -Force
 
       - uses: actions/upload-artifact@v4
         with:
-          name: macos-arm64
-          path: dist/mix-llm-proxy-aarch64-apple-darwin.tar.gz
+          name: release-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
 
   publish:
     name: Publish GitHub Release
-    needs: macos
+    needs: build
     runs-on: ubuntu-latest
     outputs:
       arm_sha: ${{ steps.checksum.outputs.arm_sha }}
+      intel_sha: ${{ steps.checksum.outputs.intel_sha }}
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
-          name: macos-arm64
+          pattern: release-*
           path: dist
+          merge-multiple: true
 
-      - name: Generate checksums
+      - name: Generate checksums and package manager manifests
         id: checksum
+        env:
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           cd dist
-          sha256sum mix-llm-proxy-aarch64-apple-darwin.tar.gz > SHA256SUMS.txt
-          arm_sha=$(awk '{print $1}' SHA256SUMS.txt)
+          version="${TAG#v}"
+          sha256sum mix-llm-proxy-*.tar.gz mix-llm-proxy-*.zip mix-llm-proxy_*.deb > SHA256SUMS.txt
+          arm_sha=$(sha256sum mix-llm-proxy-aarch64-apple-darwin.tar.gz | awk '{print $1}')
+          intel_sha=$(sha256sum mix-llm-proxy-x86_64-apple-darwin.tar.gz | awk '{print $1}')
+          x64_sha=$(sha256sum mix-llm-proxy-x86_64-pc-windows-msvc.zip | awk '{print $1}')
+          arm64_sha=$(sha256sum mix-llm-proxy-aarch64-pc-windows-msvc.zip | awk '{print $1}')
+          bash ../scripts/render-scoop-manifest.sh "${REPOSITORY}" "${TAG}" "${version}" "${x64_sha}" "${arm64_sha}" > mix-llm-proxy.json
           echo "arm_sha=${arm_sha}" >> "$GITHUB_OUTPUT"
+          echo "intel_sha=${intel_sha}" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
         env:
@@ -93,6 +183,25 @@ jobs:
               --generate-notes
           fi
 
+  apt:
+    name: Publish APT repository
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-linux-*
+          path: packages
+          merge-multiple: true
+
+      - name: Publish apt-repo branch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: bash scripts/publish-apt-repo.sh "$GITHUB_TOKEN" "$REPOSITORY" packages
+
   homebrew:
     name: Publish Homebrew formula
     needs: publish
@@ -107,4 +216,5 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
           ARM_SHA: ${{ needs.publish.outputs.arm_sha }}
+          INTEL_SHA: ${{ needs.publish.outputs.intel_sha }}
         run: bash scripts/publish-homebrew.sh

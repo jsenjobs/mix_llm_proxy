@@ -121,10 +121,7 @@ fn codex_apply_is_idempotent_and_refuses_foreign_top_level_keys() {
     // point at the catalog it wrote and the catalog must list the proxy model
     // with the mapped context window.
     let catalog = paths.codex_model_catalog();
-    assert!(first.contains(&format!(
-        "model_catalog_json = \"{}\"",
-        catalog.display()
-    )));
+    assert!(first.contains(&format!("model_catalog_json = \"{}\"", catalog.display())));
     let parsed_catalog: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&catalog).unwrap()).unwrap();
     assert_eq!(parsed_catalog["models"][0]["slug"], "m");
@@ -137,10 +134,7 @@ fn codex_apply_is_idempotent_and_refuses_foreign_top_level_keys() {
         parsed.get("model_provider").and_then(toml::Value::as_str),
         Some("mix-llm-proxy")
     );
-    assert_eq!(
-        parsed.get("model").and_then(toml::Value::as_str),
-        Some("m")
-    );
+    assert_eq!(parsed.get("model").and_then(toml::Value::as_str), Some("m"));
     let provider = &parsed["model_providers"]["mix-llm-proxy"];
     assert!(provider.get("model").is_none(), "{first}");
     assert!(provider.get("model_provider").is_none(), "{first}");
@@ -198,10 +192,12 @@ model = \"m\"\n",
     let provider = &parsed["model_providers"]["mix-llm-proxy"];
     assert!(provider.get("model").is_none(), "{text}");
     assert!(provider.get("model_provider").is_none(), "{text}");
-    assert!(provider["base_url"]
-        .as_str()
-        .unwrap()
-        .starts_with("http://127.0.0.1:15722/codex/default/v1"));
+    assert!(
+        provider["base_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://127.0.0.1:15722/codex/default/v1")
+    );
 }
 
 #[test]
@@ -638,15 +634,17 @@ fn openclaw_apply_adds_provider_and_primary_model() {
 }
 
 #[test]
-fn pi_apply_adds_only_its_additive_provider() {
+fn pi_apply_adds_provider_and_selects_it_in_settings() {
     let (_dir, paths, config) = setup();
     let file = paths.pi_models();
+    let settings = paths.pi_settings();
     let original = r#"{
   "providers": {
     "mine": { "baseUrl": "https://mine", "api": "openai-completions", "models": [] }
   }
 }"#;
     fs::write(&file, original).unwrap();
+    fs::write(&settings, r#"{"theme": "dark"}"#).unwrap();
     takeover::apply(&paths, &config, AgentKind::Pi).unwrap();
     let applied: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
@@ -655,6 +653,11 @@ fn pi_apply_adds_only_its_additive_provider() {
     assert_eq!(ours["api"], "openai-completions");
     assert_eq!(ours["models"][0]["id"], "m");
     assert_eq!(applied["providers"]["mine"]["baseUrl"], "https://mine");
+    let applied_settings: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(applied_settings["defaultProvider"], "mix-llm-proxy");
+    assert_eq!(applied_settings["defaultModel"], "m");
+    assert_eq!(applied_settings["theme"], "dark");
     assert_eq!(
         takeover::status_all(&paths, &config)
             .iter()
@@ -665,6 +668,10 @@ fn pi_apply_adds_only_its_additive_provider() {
     );
     takeover::revert(&paths, AgentKind::Pi).unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(&settings).unwrap(),
+        r#"{"theme": "dark"}"#
+    );
 }
 
 #[test]
@@ -701,17 +708,27 @@ fn hermes_apply_writes_provider_and_default_model() {
 }
 
 #[test]
-fn gemini_apply_writes_native_gateway_env_and_restores() {
+fn gemini_apply_writes_native_gateway_env_and_selects_auth_type() {
     let (_dir, paths, config) = setup();
     let file = paths.gemini_env();
+    let settings = paths.gemini_settings();
     let original = "USER_SETTING=keep\nGEMINI_MODEL=old\n";
+    let original_settings = r#"{"theme": "dark"}"#;
     fs::write(&file, original).unwrap();
+    fs::write(&settings, original_settings).unwrap();
     takeover::apply(&paths, &config, AgentKind::Gemini).unwrap();
     let applied = fs::read_to_string(&file).unwrap();
     assert!(applied.contains("USER_SETTING=keep"));
     assert!(applied.contains("GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:15722/gemini/default"));
     assert!(applied.contains("GEMINI_API_KEY=PROXY_MANAGED"));
     assert!(applied.contains("GEMINI_MODEL=m"));
+    let applied_settings: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(
+        applied_settings["security"]["auth"]["selectedType"],
+        "gemini-api-key"
+    );
+    assert_eq!(applied_settings["theme"], "dark");
     assert_eq!(
         takeover::status_all(&paths, &config)
             .iter()
@@ -722,6 +739,7 @@ fn gemini_apply_writes_native_gateway_env_and_restores() {
     );
     takeover::revert(&paths, AgentKind::Gemini).unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    assert_eq!(fs::read_to_string(&settings).unwrap(), original_settings);
 }
 
 #[test]
@@ -790,6 +808,9 @@ fn codebuddy_apply_adds_managed_custom_models_and_restores() {
         "http://127.0.0.1:15722/codebuddy/default/v1/chat/completions"
     );
     assert_eq!(applied["extra"], 1);
+    let applied_settings: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(paths.codebuddy_settings()).unwrap()).unwrap();
+    assert_eq!(applied_settings["model"], "m");
     assert_eq!(
         takeover::status_all(&paths, &config)
             .iter()
@@ -800,6 +821,7 @@ fn codebuddy_apply_adds_managed_custom_models_and_restores() {
     );
     takeover::revert(&paths, AgentKind::Codebuddy).unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    assert!(!paths.codebuddy_settings().exists());
 }
 
 #[test]
@@ -920,11 +942,48 @@ fn every_harness_takeover_writes_the_context_window() {
         doc["custom_provider"]["mix-llm-proxy"]["models"]["m"]["context_window"],
         1_000_000
     );
+    assert_eq!(doc["defaultModel"], "custom_provider:mix-llm-proxy/m");
 
     takeover::apply(&paths, &config, AgentKind::Hermes).unwrap();
     let doc: serde_yaml::Value = serde_yaml::from_str(&text(&paths.hermes_config())).unwrap();
     assert_eq!(
         doc["custom_providers"][0]["models"]["m"]["context_window"],
         1_000_000
+    );
+}
+
+#[test]
+fn copilot_apply_selects_managed_model_in_settings_and_restores() {
+    let (_dir, paths, config) = setup();
+    let file = paths.copilot_providers();
+    let settings = paths.copilot_settings();
+    let original = r#"{"providers":[],"models":[],"extra":2}"#;
+    fs::write(&file, original).unwrap();
+    fs::write(&settings, r#"{"theme":"dark"}"#).unwrap();
+    takeover::apply(&paths, &config, AgentKind::Copilot).unwrap();
+    let applied: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        applied["providers"][0]["baseUrl"],
+        "http://127.0.0.1:15722/copilot/default/v1"
+    );
+    assert_eq!(applied["extra"], 2);
+    let applied_settings: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(applied_settings["model"], "mix-llm-proxy/m");
+    assert_eq!(applied_settings["theme"], "dark");
+    assert_eq!(
+        takeover::status_all(&paths, &config)
+            .iter()
+            .find(|(k, _)| *k == AgentKind::Copilot)
+            .unwrap()
+            .1,
+        TakeoverStatus::Applied
+    );
+    takeover::revert(&paths, AgentKind::Copilot).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(&settings).unwrap(),
+        r#"{"theme":"dark"}"#
     );
 }

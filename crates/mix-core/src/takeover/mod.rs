@@ -455,9 +455,8 @@ pub struct TakeoverPaths {
 
 impl TakeoverPaths {
     pub fn system() -> Self {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
         Self {
-            home: PathBuf::from(home),
+            home: PathBuf::from(crate::config::user_home_dir()),
             state: Config::home(),
         }
     }
@@ -513,12 +512,22 @@ impl TakeoverPaths {
 
     /// Gemini CLI reads its native gateway overrides from `~/.gemini/.env`.
     pub fn gemini_env(&self) -> PathBuf {
+        self.gemini_dir().join(".env")
+    }
+
+    /// Gemini CLI's user settings select the API-key auth type so the gateway
+    /// overrides in `.env` are accepted.
+    pub fn gemini_settings(&self) -> PathBuf {
+        self.gemini_dir().join("settings.json")
+    }
+
+    fn gemini_dir(&self) -> PathBuf {
         if let Ok(dir) = std::env::var("GEMINI_CONFIG_DIR")
             && !dir.is_empty()
         {
-            return PathBuf::from(dir).join(".env");
+            return PathBuf::from(dir);
         }
-        self.home.join(".gemini").join(".env")
+        self.home.join(".gemini")
     }
 
     /// Hermes' provider registry and default route live in one YAML file.
@@ -548,12 +557,22 @@ impl TakeoverPaths {
 
     /// Pi stores additive providers in `PI_CODING_AGENT_DIR/models.json`.
     pub fn pi_models(&self) -> PathBuf {
+        self.pi_agent_dir().join("models.json")
+    }
+
+    /// Pi's default provider/model selection lives in `settings.json` next to
+    /// `models.json`.
+    pub fn pi_settings(&self) -> PathBuf {
+        self.pi_agent_dir().join("settings.json")
+    }
+
+    fn pi_agent_dir(&self) -> PathBuf {
         if let Ok(dir) = std::env::var("PI_CODING_AGENT_DIR")
             && !dir.is_empty()
         {
-            return PathBuf::from(dir).join("models.json");
+            return PathBuf::from(dir);
         }
-        self.home.join(".pi").join("agent").join("models.json")
+        self.home.join(".pi").join("agent")
     }
 
     pub fn workbuddy_models(&self) -> PathBuf {
@@ -571,12 +590,22 @@ impl TakeoverPaths {
     }
 
     pub fn codebuddy_models(&self) -> PathBuf {
+        self.codebuddy_dir().join("models.json")
+    }
+
+    /// CodeBuddy's selected default model lives in `settings.json` next to
+    /// `models.json`.
+    pub fn codebuddy_settings(&self) -> PathBuf {
+        self.codebuddy_dir().join("settings.json")
+    }
+
+    fn codebuddy_dir(&self) -> PathBuf {
         if let Ok(dir) = std::env::var("CODEBUDDY_CONFIG_DIR")
             && !dir.is_empty()
         {
-            return PathBuf::from(dir).join("models.json");
+            return PathBuf::from(dir);
         }
-        self.home.join(".codebuddy").join("models.json")
+        self.home.join(".codebuddy")
     }
 
     pub fn kimi_config(&self) -> PathBuf {
@@ -640,12 +669,22 @@ impl TakeoverPaths {
         {
             return PathBuf::from(path);
         }
+        self.copilot_dir().join("providers.json")
+    }
+
+    /// Copilot CLI's selected model lives in `settings.json` next to
+    /// `providers.json`.
+    pub fn copilot_settings(&self) -> PathBuf {
+        self.copilot_dir().join("settings.json")
+    }
+
+    fn copilot_dir(&self) -> PathBuf {
         if let Ok(dir) = std::env::var("COPILOT_HOME")
             && !dir.is_empty()
         {
-            return PathBuf::from(dir).join("providers.json");
+            return PathBuf::from(dir);
         }
-        self.home.join(".copilot").join("providers.json")
+        self.home.join(".copilot")
     }
 
     pub fn zcode_provider_config(&self) -> PathBuf {

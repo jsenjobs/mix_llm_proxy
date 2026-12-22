@@ -29,6 +29,17 @@ fn route_models(config: &Config, profile: &AgentConfig) -> Value {
     Value::Mapping(models)
 }
 
+fn default_model<'a>(profile: &'a AgentConfig) -> Option<&'a String> {
+    profile
+        .roles
+        .get("default")
+        .or_else(|| profile.mapped_models.first())
+}
+
+fn managed_model_key(profile: &AgentConfig) -> Option<String> {
+    default_model(profile).map(|model| format!("custom_provider:{ROUTE_NAME}/{model}"))
+}
+
 fn managed_document(original: &str, config: &Config) -> Result<String, TakeoverError> {
     let profile = takeover_config(config, AgentKind::Mcode)?;
     let mut document: Value = if original.trim().is_empty() {
@@ -75,6 +86,12 @@ fn managed_document(original: &str, config: &Config) -> Result<String, TakeoverE
         route_models(config, profile),
     );
     providers.insert(Value::String(ROUTE_NAME.into()), Value::Mapping(provider));
+    if let Some(model_key) = managed_model_key(profile) {
+        root.insert(
+            Value::String("defaultModel".into()),
+            Value::String(model_key),
+        );
+    }
     serde_yaml::to_string(&document).map_err(|e| TakeoverError::Yaml(e.to_string()))
 }
 
@@ -100,11 +117,20 @@ pub fn revert(paths: &TakeoverPaths) -> Result<(), TakeoverError> {
     };
     let mut document: Value =
         serde_yaml::from_str(&original).map_err(|e| TakeoverError::Yaml(e.to_string()))?;
-    if let Some(providers) = document
-        .get_mut("custom_provider")
-        .and_then(Value::as_mapping_mut)
-    {
-        providers.remove(Value::String(ROUTE_NAME.into()));
+    if let Some(root) = document.as_mapping_mut() {
+        if let Some(providers) = root
+            .get_mut(Value::String("custom_provider".into()))
+            .and_then(Value::as_mapping_mut)
+        {
+            providers.remove(Value::String(ROUTE_NAME.into()));
+        }
+        let ours = root
+            .get(Value::String("defaultModel".into()))
+            .and_then(Value::as_str)
+            .is_some_and(|model| model.starts_with(&format!("custom_provider:{ROUTE_NAME}/")));
+        if ours {
+            root.remove(Value::String("defaultModel".into()));
+        }
     }
     write_atomic(
         &path,
@@ -134,11 +160,16 @@ pub fn status(paths: &TakeoverPaths, config: &Config) -> TakeoverStatus {
         "{}/v1",
         gateway_profile_base(config, AgentKind::Mcode, &profile.name)
     );
-    if provider
-        .get("options")
-        .and_then(|options| options.get("baseURL"))
+    let model_matches = document
+        .get("defaultModel")
         .and_then(Value::as_str)
-        == Some(expected.as_str())
+        .is_some_and(|model| Some(model.to_string()) == managed_model_key(profile));
+    if model_matches
+        && provider
+            .get("options")
+            .and_then(|options| options.get("baseURL"))
+            .and_then(Value::as_str)
+            == Some(expected.as_str())
     {
         TakeoverStatus::Applied
     } else {

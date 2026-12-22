@@ -3,6 +3,7 @@
 
 import json
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -15,6 +16,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.endswith("/chat/completions"):
             self.chat(body)
+            return
+        if ":generateContent" in self.path or ":streamGenerateContent" in self.path:
+            self.gemini(body)
             return
         if self.server.status != 200:
             payload = json.dumps(
@@ -37,22 +41,21 @@ class Handler(BaseHTTPRequestHandler):
                 "status": "in_progress",
                 "content": [],
             }
-            events = [
-                'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_fake","status":"in_progress"}}\n\n',
-                "event: response.output_item.added\ndata: "
-                + json.dumps({"type": "response.output_item.added", "output_index": 0, "item": item})
-                + "\n\n",
-                'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","item_id":"msg_fake","output_index":0,"content_index":0,"delta":"pong"}\n\n',
-                'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_fake","status":"completed","output":[{"id":"msg_fake","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"pong","annotations":[]}]}],"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}\n\n',
-            ]
-            for event in events:
-                self.wfile.write(event.encode())
-                self.wfile.flush()
-            return
-        payload = json.dumps(
-            {
+            created = int(time.time())
+            created_response = {
                 "id": "resp_fake",
                 "object": "response",
+                "created_at": created,
+                "model": "remote",
+                "status": "in_progress",
+                "output": [],
+                "usage": None,
+            }
+            completed_response = {
+                "id": "resp_fake",
+                "object": "response",
+                "created_at": created,
+                "model": "remote",
                 "status": "completed",
                 "output": [
                     {
@@ -63,7 +66,68 @@ class Handler(BaseHTTPRequestHandler):
                         "content": [{"type": "output_text", "text": "pong", "annotations": []}],
                     }
                 ],
-                "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+                "usage": {
+                    "input_tokens": 3,
+                    "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens": 1,
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                    "total_tokens": 4,
+                },
+            }
+            completed_item = {
+                "id": "msg_fake",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "pong", "annotations": []}],
+            }
+            events = [
+                "event: response.created\ndata: "
+                + json.dumps({"type": "response.created", "sequence_number": 0, "response": created_response})
+                + "\n\n",
+                "event: response.output_item.added\ndata: "
+                + json.dumps({"type": "response.output_item.added", "sequence_number": 1, "output_index": 0, "item": item})
+                + "\n\n",
+                "event: response.output_text.delta\ndata: "
+                + json.dumps({"type": "response.output_text.delta", "sequence_number": 2, "item_id": "msg_fake", "output_index": 0, "content_index": 0, "delta": "pong"})
+                + "\n\n",
+                "event: response.output_text.done\ndata: "
+                + json.dumps({"type": "response.output_text.done", "sequence_number": 3, "item_id": "msg_fake", "output_index": 0, "content_index": 0, "text": "pong"})
+                + "\n\n",
+                "event: response.output_item.done\ndata: "
+                + json.dumps({"type": "response.output_item.done", "sequence_number": 4, "output_index": 0, "item": completed_item})
+                + "\n\n",
+                "event: response.completed\ndata: "
+                + json.dumps({"type": "response.completed", "sequence_number": 5, "response": completed_response})
+                + "\n\n",
+            ]
+            for event in events:
+                self.wfile.write(event.encode())
+                self.wfile.flush()
+            return
+        payload = json.dumps(
+            {
+                "id": "resp_fake",
+                "object": "response",
+                "created_at": int(time.time()),
+                "model": "remote",
+                "status": "completed",
+                "output": [
+                    {
+                        "id": "msg_fake",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "pong", "annotations": []}],
+                    }
+                ],
+                "usage": {
+                    "input_tokens": 3,
+                    "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens": 1,
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                    "total_tokens": 4,
+                },
             }
         ).encode()
         self.send_response(200)
@@ -190,6 +254,46 @@ class Handler(BaseHTTPRequestHandler):
                 "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
             }
         ).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def gemini(self, body):
+        """Gemini generateContent, both non-streaming and SSE."""
+        if self.server.status != 200:
+            payload = json.dumps(
+                {"error": {"code": self.server.status, "message": "fake failure", "status": "INTERNAL"}}
+            ).encode()
+            self.send_response(self.server.status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        reply = {
+            "candidates": [
+                {
+                    "content": {"role": "model", "parts": [{"text": "pong"}]},
+                    "finishReason": "STOP",
+                    "index": 0,
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 3,
+                "candidatesTokenCount": 1,
+                "totalTokenCount": 4,
+            },
+        }
+        if ":streamGenerateContent" in self.path or "alt=sse" in self.path:
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(("data: " + json.dumps(reply) + "\n\n").encode())
+            self.wfile.flush()
+            return
+        payload = json.dumps(reply).encode()
         self.send_response(200)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(payload)))

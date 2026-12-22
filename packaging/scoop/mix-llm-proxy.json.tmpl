@@ -1,0 +1,30 @@
+{
+  "version": "@@VERSION@@",
+  "description": "Unified local LLM gateway with failover and terminal UI",
+  "homepage": "https://github.com/@@REPOSITORY@@",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/@@REPOSITORY@@/releases/download/@@TAG@@/mix-llm-proxy-x86_64-pc-windows-msvc.zip",
+      "hash": "@@X64_SHA@@"
+    },
+    "arm64": {
+      "url": "https://github.com/@@REPOSITORY@@/releases/download/@@TAG@@/mix-llm-proxy-aarch64-pc-windows-msvc.zip",
+      "hash": "@@ARM64_SHA@@"
+    }
+  },
+  "bin": "mix-llm-proxy.exe",
+  "checkver": {
+    "github": "https://github.com/@@REPOSITORY@@"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/@@REPOSITORY@@/releases/download/v$version/mix-llm-proxy-x86_64-pc-windows-msvc.zip"
+      },
+      "arm64": {
+        "url": "https://github.com/@@REPOSITORY@@/releases/download/v$version/mix-llm-proxy-aarch64-pc-windows-msvc.zip"
+      }
+    }
+  }
+}
