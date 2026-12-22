@@ -35,7 +35,22 @@ jobs:
           key: ubuntu-test
 
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        env:
+          RUST_BACKTRACE: "1"
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked 2>&1 | tee test-output.log
+
+      - name: Report test failures
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          lines = Path("test-output.log").read_text(errors="replace").splitlines()[-200:]
+          for line in lines:
+              safe = line.replace("%", "%25").replace("\r", "%0D")
+              print(f"::error::{safe}")
+          PY
 
   build:
     name: Build ${{ matrix.name }}
