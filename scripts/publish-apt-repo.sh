@@ -14,6 +14,14 @@ token="$1"
 repository="$2"
 deb_dir="$3"
 
+if [ ! -d "$deb_dir" ]; then
+  echo "deb directory not found: $deb_dir" >&2
+  exit 1
+fi
+# The script changes into the cloned repository below; resolve the caller's
+# relative path (CI passes "packages") before that.
+deb_dir="$(cd "$deb_dir" && pwd)"
+
 workdir="$(mktemp -d)"
 trap 'rm -rf "$workdir"' EXIT
 
