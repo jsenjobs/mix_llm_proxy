@@ -43,37 +43,50 @@ pub fn logs_page() -> impl IntoElement {
                 .flex_col()
                 .flex_grow(1.0)
                 .min_h(px(0.0))
-                .child(
-                    text(move || {
-                        let _ = tick.get();
-                        let since = mix_core::logstore::now_ms() - 24 * 3600 * 1000;
-                        match stats_gateway.logs.stats_since(since) {
-                            Ok(stats) => format!(
-                                "近24h{}·成功{}·转移{}·总Token{}·平均{}·QPS{}·首字{}·{}·↑{}↓{}",
-                                stats.total,
-                                stats.ok,
-                                stats.failover,
-                                crate::format::tokens(stats.total_tokens),
-                                stats
-                                    .avg_duration_ms
-                                    .map(|ms| crate::format::duration(ms as i64))
-                                    .unwrap_or_else(|| "—".into()),
-                                crate::format::qps(stats.qps),
-                                stats
-                                    .avg_first_token_ms
-                                    .map(|ms| crate::format::duration(ms as i64))
-                                    .unwrap_or_else(|| "—".into()),
-                                crate::format::rate(stats.output_tokens_per_sec),
-                                crate::format::tokens(stats.input_tokens),
-                                crate::format::tokens(stats.output_tokens),
-                            ),
-                            Err(_) => String::new(),
-                        }
-                    })
-                    .text_size(px(10.0))
-                    .text_color(nsh_base::theme().muted_foreground)
-                    .truncate(),
-                )
+                .child(dynamic(move || {
+                    let _ = tick.get();
+                    let since = mix_core::logstore::now_ms() - 24 * 3600 * 1000;
+                    let Ok(stats) = stats_gateway.logs.stats_since(since) else {
+                        return view().into_element();
+                    };
+                    let requests = format!(
+                        "近24h {} · 成功 {} · 转移 {} · 总Token {}",
+                        stats.total,
+                        stats.ok,
+                        stats.failover,
+                        crate::format::tokens(stats.total_tokens),
+                    );
+                    let performance = format!(
+                        "平均 {} · QPS {} · 首字 {} · {} · ↑{} ↓{}",
+                        stats
+                            .avg_duration_ms
+                            .map(|ms| crate::format::duration(ms as i64))
+                            .unwrap_or_else(|| "—".into()),
+                        crate::format::qps(stats.qps),
+                        stats
+                            .avg_first_token_ms
+                            .map(|ms| crate::format::duration(ms as i64))
+                            .unwrap_or_else(|| "—".into()),
+                        crate::format::rate(stats.output_tokens_per_sec),
+                        crate::format::tokens(stats.input_tokens),
+                        crate::format::tokens(stats.output_tokens),
+                    );
+                    view()
+                        .flex_col()
+                        .child(
+                            text(requests)
+                                .text_size(px(10.0))
+                                .text_color(nsh_base::theme().muted_foreground)
+                                .truncate(),
+                        )
+                        .child(
+                            text(performance)
+                                .text_size(px(10.0))
+                                .text_color(nsh_base::theme().muted_foreground)
+                                .truncate(),
+                        )
+                        .into_element()
+                }))
                 .child(log_header())
                 .child(components::list_body(
                     ui.list_rows,
@@ -218,15 +231,15 @@ fn list_view(rows: Vec<mix_core::logstore::RequestRow>) -> impl IntoElement {
                         } else {
                             row.status_code.to_string()
                         })
-                            .w(px(50.0))
-                            .flex_shrink_0()
-                            .text_size(px(10.0))
-                            .text_color(match tone {
-                                Tone::Good => nsh_base::theme().primary,
-                                Tone::HalfOpen => nsh_base::theme().chart_3,
-                                Tone::Warn => nsh_base::theme().destructive,
-                                Tone::Accent | Tone::Muted => nsh_base::theme().muted_foreground,
-                            }),
+                        .w(px(50.0))
+                        .flex_shrink_0()
+                        .text_size(px(10.0))
+                        .text_color(match tone {
+                            Tone::Good => nsh_base::theme().primary,
+                            Tone::HalfOpen => nsh_base::theme().chart_3,
+                            Tone::Warn => nsh_base::theme().destructive,
+                            Tone::Accent | Tone::Muted => nsh_base::theme().muted_foreground,
+                        }),
                     )
                     .child(
                         text(format!(

@@ -99,7 +99,9 @@ impl RequestRow {
     pub fn circuit_skipped(&self, attempts: &[AttemptRecord]) -> bool {
         self.status_code == 503
             && !attempts.is_empty()
-            && attempts.iter().all(|attempt| attempt.outcome == "circuit_open")
+            && attempts
+                .iter()
+                .all(|attempt| attempt.outcome == "circuit_open")
     }
 
     /// Tokens generated after the first content token. For non-streaming
@@ -140,7 +142,11 @@ pub struct Stats {
     pub output_tokens_per_sec: Option<f64>,
     pub input_tokens: i64,
     pub output_tokens: i64,
-    /// Sum of input and output tokens in the window.
+    /// Total tokens consumed in the window. Providers report token usage
+    /// with different inclusion rules: Anthropic Messages reports cached
+    /// prompt tokens separately from `input_tokens`, and Gemini reports
+    /// thinking tokens separately from `candidatesTokenCount`; OpenAI
+    /// protocols already include both in their prompt/completion counts.
     pub total_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_creation_tokens: i64,
@@ -356,6 +362,7 @@ impl LogStore {
             output_tokens,
             cache_read_tokens,
             cache_creation_tokens,
+            total_tokens,
             generated_tokens,
             generation_ms,
             recent_requests,
@@ -372,6 +379,7 @@ impl LogStore {
             i64,
             i64,
             i64,
+            i64,
         ) = connection.query_row(
             "SELECT COUNT(*), COALESCE(SUM(status_code < 400 AND status_code > 0 \
              AND COALESCE(error_message, '') = ''), 0), \
@@ -381,6 +389,12 @@ impl LogStore {
              COALESCE(SUM(COALESCE(output_tokens, 0)), 0), \
              COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0), \
              COALESCE(SUM(COALESCE(cache_creation_tokens, 0)), 0), \
+             COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) \
+                      + CASE WHEN protocol = 'messages' \
+                             THEN COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0) \
+                             ELSE 0 END \
+                      + CASE WHEN protocol = 'gemini' \
+                             THEN COALESCE(reasoning_tokens, 0) ELSE 0 END), 0), \
              COALESCE(SUM(CASE WHEN output_tokens > 0 AND duration_ms > COALESCE(first_token_ms, 0) \
                       THEN output_tokens ELSE 0 END), 0), \
              COALESCE(SUM(CASE WHEN output_tokens > 0 AND duration_ms > COALESCE(first_token_ms, 0) \
@@ -402,6 +416,7 @@ impl LogStore {
                     row.get(9)?,
                     row.get(10)?,
                     row.get(11)?,
+                    row.get(12)?,
                 ))
             },
         )?;
@@ -416,7 +431,7 @@ impl LogStore {
                 .then_some(generated_tokens as f64 * 1000.0 / generation_ms as f64),
             input_tokens,
             output_tokens,
-            total_tokens: input_tokens + output_tokens,
+            total_tokens,
             cache_read_tokens,
             cache_creation_tokens,
         })
@@ -872,6 +887,57 @@ mod tests {
         let stats = store.stats_since(now - 24 * 3600 * 1000).unwrap();
         let qps = stats.qps.unwrap();
         assert!(qps > 0.0 && qps < 0.1, "unexpected qps: {qps}");
+    }
+
+    #[test]
+    fn total_tokens_matches_each_protocols_usage_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LogStore::open(&dir.path().join("logs.db")).unwrap();
+        let writer = store.writer();
+        // Messages reports cached prompt tokens separately from input_tokens.
+        let mut messages = sample_request("messages", "m1", 200, 1000);
+        messages.protocol = Protocol::Messages;
+        messages.input_tokens = Some(100);
+        messages.output_tokens = Some(20);
+        messages.cache_read_tokens = Some(400);
+        messages.cache_creation_tokens = Some(30);
+        messages.reasoning_tokens = None;
+        writer.request(&messages);
+
+        // Chat/Responses prompt/completion counts already include cached and
+        // reasoning tokens; adding them again would double count.
+        let mut chat = sample_request("chat", "m1", 200, 1000);
+        chat.protocol = Protocol::Chat;
+        chat.input_tokens = Some(500);
+        chat.output_tokens = Some(25);
+        chat.cache_read_tokens = Some(400);
+        chat.reasoning_tokens = Some(10);
+        writer.request(&chat);
+
+        let mut responses = sample_request("responses", "m1", 200, 1000);
+        responses.protocol = Protocol::Responses;
+        responses.input_tokens = Some(500);
+        responses.output_tokens = Some(25);
+        responses.cache_read_tokens = Some(400);
+        responses.reasoning_tokens = Some(10);
+        writer.request(&responses);
+
+        // Gemini reports thinking tokens outside candidatesTokenCount, while
+        // cached prompt tokens are already part of promptTokenCount.
+        let mut gemini = sample_request("gemini", "m1", 200, 1000);
+        gemini.protocol = Protocol::Gemini;
+        gemini.input_tokens = Some(100);
+        gemini.output_tokens = Some(20);
+        gemini.cache_read_tokens = Some(40);
+        gemini.reasoning_tokens = Some(7);
+        writer.request(&gemini);
+        writer.flush();
+
+        let stats = store.stats_since(0).unwrap();
+        assert_eq!(
+            stats.total_tokens,
+            (100 + 20 + 400 + 30) + (500 + 25) + (500 + 25) + (100 + 20 + 7)
+        );
     }
 
     #[test]

@@ -17,131 +17,106 @@ pub fn overview_page() -> impl IntoElement {
         .flex_col()
         .gap_2()
         .min_h(px(0.0))
-        .child(
+        .child(dynamic(move || {
+            let _ = tick.get();
+            let now = mix_core::logstore::now_ms();
+            let day = 24 * 3600 * 1000i64;
+            let stats_24h = gateway.logs.stats_since(now - day).ok();
+            let stats_7d = gateway.logs.stats_since(now - 7 * day).ok();
+            let stats_30d = gateway.logs.stats_since(now - 30 * day).ok();
+            let listen = gateway.config.load().server.listen.clone();
+
+            let requests_card = {
+                let value = stats_24h
+                    .as_ref()
+                    .map(|stats| stats.total.to_string())
+                    .unwrap_or_else(|| "—".into());
+                let extra = stats_24h.as_ref().map(|stats| {
+                    view()
+                        .flex_col()
+                        .gap_1()
+                        .child(badge(format!("成功 {}", stats.ok), Tone::Good))
+                        .child(badge(format!("转移 {}", stats.failover), Tone::Muted))
+                        .into_element()
+                });
+                stat_card("近24h 请求", value, extra)
+            };
+
+            let token_card = {
+                let qps = stats_24h
+                    .as_ref()
+                    .map(|stats| crate::format::qps(stats.qps))
+                    .unwrap_or_else(|| "—".into());
+                let mut body = view().flex_col().gap_1();
+                for (label, stats) in [
+                    ("24h", &stats_24h),
+                    ("7天", &stats_7d),
+                    ("30天", &stats_30d),
+                ] {
+                    let total = stats
+                        .as_ref()
+                        .map(|stats| crate::format::tokens(stats.total_tokens))
+                        .unwrap_or_else(|| "—".into());
+                    body = body.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                text(label.to_string())
+                                    .w(px(44.0))
+                                    .flex_shrink_0()
+                                    .text_size(px(11.0))
+                                    .text_color(nsh_base::theme().muted_foreground),
+                            )
+                            .child(
+                                text(total)
+                                    .text_size(px(14.0))
+                                    .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
+                                    .text_color(nsh_base::theme().primary),
+                            ),
+                    );
+                }
+                components::panel(
+                    "Token 用量",
+                    false,
+                    badge(format!("QPS {qps}"), Tone::Muted),
+                    body,
+                )
+            };
+
+            let avg_card = {
+                let value = stats_24h
+                    .as_ref()
+                    .and_then(|stats| stats.avg_duration_ms)
+                    .map(|ms| crate::format::duration(ms as i64))
+                    .unwrap_or_else(|| "—".into());
+                let extra = stats_24h.as_ref().map(|stats| {
+                    badge(
+                        format!(
+                            "首字 {}",
+                            stats
+                                .avg_first_token_ms
+                                .map(|ms| crate::format::duration(ms as i64))
+                                .unwrap_or_else(|| "—".into())
+                        ),
+                        Tone::Muted,
+                    )
+                    .into_element()
+                });
+                stat_card("平均耗时", value, extra)
+            };
+
             view()
                 .flex_row()
                 .gap_2()
-                .h(px(88.0))
-                .child(stat_card(
-                    "监听地址",
-                    {
-                        let gateway = gateway.clone();
-                        move || {
-                            let _ = tick.get();
-                            gateway.config.load().server.listen.clone()
-                        }
-                    },
-                    None,
-                ))
-                .child(stat_card(
-                    "今日请求",
-                    {
-                        let gateway = gateway.clone();
-                        move || {
-                            let _ = tick.get();
-                            let since = mix_core::logstore::now_ms() - 24 * 3600 * 1000;
-                            match gateway.logs.stats_since(since) {
-                                Ok(stats) => stats.total.to_string(),
-                                Err(_) => "—".into(),
-                            }
-                        }
-                    },
-                    Some(dynamic({
-                        let gateway = gateway.clone();
-                        move || {
-                            let _ = tick.get();
-                            let since = mix_core::logstore::now_ms() - 24 * 3600 * 1000;
-                            match gateway.logs.stats_since(since) {
-                                Ok(stats) => view()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(badge(format!("成功 {}", stats.ok), Tone::Good))
-                                    .child(badge(format!("转移 {}", stats.failover), Tone::Muted))
-                                    .into_element(),
-                                Err(_) => view().into_element(),
-                            }
-                        }
-                    })),
-                ))
-                .child(stat_card(
-                    "24h Token",
-                    {
-                        let gateway = gateway.clone();
-                        move || {
-                            let _ = tick.get();
-                            let since = mix_core::logstore::now_ms() - 24 * 3600 * 1000;
-                            match gateway.logs.stats_since(since) {
-                                Ok(stats) => crate::format::tokens(stats.total_tokens),
-                                Err(_) => "—".into(),
-                            }
-                        }
-                    },
-                    Some(dynamic({
-                        let gateway = gateway.clone();
-                        move || {
-                            let _ = tick.get();
-                            let since = mix_core::logstore::now_ms() - 24 * 3600 * 1000;
-                            match gateway.logs.stats_since(since) {
-                                Ok(stats) => view()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(badge(
-                                        format!(
-                                            "↑{} ↓{}",
-                                            crate::format::tokens(stats.input_tokens),
-                                            crate::format::tokens(stats.output_tokens)
-                                        ),
-                                        Tone::Muted,
-                                    ))
-                                    .child(badge(
-                                        format!("QPS {}", crate::format::qps(stats.qps)),
-                                        Tone::Muted,
-                                    ))
-                                    .into_element(),
-                                Err(_) => view().into_element(),
-                            }
-                        }
-                    })),
-                ))
-                .child(stat_card(
-                    "平均耗时",
-                    {
-                        let gateway = gateway.clone();
-                        move || {
-                            let _ = tick.get();
-                            let since = mix_core::logstore::now_ms() - 24 * 3600 * 1000;
-                            match gateway.logs.stats_since(since) {
-                                Ok(stats) => stats
-                                    .avg_duration_ms
-                                    .map(|ms| crate::format::duration(ms as i64))
-                                    .unwrap_or_else(|| "—".into()),
-                                Err(_) => "—".into(),
-                            }
-                        }
-                    },
-                    Some(dynamic({
-                        let gateway = gateway.clone();
-                        move || {
-                            let _ = tick.get();
-                            let since = mix_core::logstore::now_ms() - 24 * 3600 * 1000;
-                            match gateway.logs.stats_since(since) {
-                                Ok(stats) => badge(
-                                    format!(
-                                        "首字 {}",
-                                        stats
-                                            .avg_first_token_ms
-                                            .map(|ms| crate::format::duration(ms as i64))
-                                            .unwrap_or_else(|| "—".into())
-                                    ),
-                                    Tone::Muted,
-                                )
-                                .into_element(),
-                                Err(_) => view().into_element(),
-                            }
-                        }
-                    })),
-                )),
-        )
+                .h(px(100.0))
+                .child(stat_card("监听地址", listen, None))
+                .child(requests_card)
+                .child(token_card)
+                .child(avg_card)
+                .into_element()
+        }))
         .child(
             view()
                 .flex_row()
@@ -188,9 +163,9 @@ pub fn overview_page() -> impl IntoElement {
 
 fn stat_card(
     title: &'static str,
-    value: impl Fn() -> String + 'static,
+    value: String,
     extra: Option<nsh_core::element::AnyElement>,
-) -> impl IntoElement {
+) -> View {
     let mut body = view().flex_col().gap_1().child(
         text(value)
             .text_size(px(20.0))

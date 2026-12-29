@@ -480,6 +480,7 @@ fn commit_provider(ui: &Rc<Ui>, state: KitState) -> bool {
         return false;
     }
     ui.draft.update(|draft| {
+        draft.checkpoint();
         if let Some(mut provider) = draft.config.providers.remove(&old_name) {
             provider.base_url = base;
             provider.api_key = key;
@@ -658,6 +659,7 @@ fn commit_model(ui: &Rc<Ui>, state: KitState) -> bool {
         return false;
     }
     ui.draft.update(|draft| {
+        draft.checkpoint();
         let mut model = match &old_name {
             Some(old) => draft.config.mapped_models.remove(old).unwrap_or_default(),
             None => mix_core::config::MappedModel::default(),
@@ -851,6 +853,7 @@ pub fn delete_target(ui: &Rc<Ui>) {
             .cloned()
     });
     ui.draft.update(|draft| {
+        draft.checkpoint();
         if let Some(model) = draft.config.mapped_models.get_mut(&name)
             && cursor < model.targets.len()
         {
@@ -893,6 +896,7 @@ fn commit_target(ui: &Rc<Ui>, state: KitState) -> bool {
     };
     let mut next_cursor = 0;
     ui.draft.update(|draft| {
+        draft.checkpoint();
         if let Some(mapped) = draft.config.mapped_models.get_mut(&context.model) {
             match context.index {
                 Some(index) if index < mapped.targets.len() => {
@@ -984,6 +988,7 @@ fn commit_setting(ui: &Rc<Ui>, state: KitState) -> bool {
         return false;
     }
     ui.draft.update(|draft| {
+        draft.checkpoint();
         draft.config = config;
         draft.dirty = true;
     });
@@ -1171,6 +1176,7 @@ fn commit_agent(ui: &Rc<Ui>, state: KitState) -> bool {
             return false;
         }
         ui.draft.update(|draft| {
+            draft.checkpoint();
             agents::configs_mut(kind, &mut draft.config).configs.push(
                 mix_core::config::AgentConfig {
                     name: name.clone(),
@@ -1279,6 +1285,7 @@ fn commit_agent(ui: &Rc<Ui>, state: KitState) -> bool {
         return false;
     }
     ui.draft.update(|draft| {
+        draft.checkpoint();
         draft.config = config.clone();
         draft.dirty = true;
     });

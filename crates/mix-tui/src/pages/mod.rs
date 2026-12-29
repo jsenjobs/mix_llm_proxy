@@ -197,6 +197,13 @@ pub fn move_item(ui: &Rc<Ui>, delta: isize) {
         return;
     }
     ui.draft.update(|draft| {
+        let Some(model) = draft.config.mapped_models.get(&name) else {
+            return;
+        };
+        if cursor >= model.targets.len() || to >= model.targets.len() {
+            return;
+        }
+        draft.checkpoint();
         let Some(model) = draft.config.mapped_models.get_mut(&name) else {
             return;
         };
@@ -365,6 +372,7 @@ pub fn add_provider(ui: &Rc<Ui>) {
     }
     let mut added = None;
     ui.draft.update(|draft| {
+        draft.checkpoint();
         let mut index = draft.config.providers.len() + 1;
         let mut name = format!("provider{index}");
         while draft.config.providers.contains_key(&name) {
@@ -421,6 +429,7 @@ fn delete_harness_profile(ui: &Rc<Ui>) {
             mix_core::takeover::revert(&mix_core::takeover::TakeoverPaths::system(), selected.kind);
     }
     ui.draft.update(|draft| {
+        draft.checkpoint();
         agents::configs_mut(selected.kind, &mut draft.config)
             .configs
             .retain(|profile| profile.name != selected.name);
@@ -466,6 +475,7 @@ pub fn delete_provider(ui: &Rc<Ui>) {
         .with(|draft| draft.config.providers.contains_key(&name));
     if removed {
         ui.draft.update(|draft| {
+            draft.checkpoint();
             draft.config.providers.remove(&name);
             draft.dirty = true;
         });
@@ -487,6 +497,7 @@ fn delete_model(ui: &Rc<Ui>) {
         return;
     };
     ui.draft.update(|draft| {
+        draft.checkpoint();
         draft.config.mapped_models.remove(&name);
         for (_, configs) in draft.config.agents.iter_mut() {
             for profile in &mut configs.configs {
@@ -596,6 +607,7 @@ pub fn toggle_selected(ui: &Rc<Ui>) {
         return;
     }
     ui.draft.update(|draft| {
+        draft.checkpoint();
         draft.config = config;
         draft.dirty = true;
     });
@@ -648,9 +660,14 @@ pub fn probe_selected(ui: &Rc<Ui>) {
                 cache.0.insert(provider.clone(), report.clone());
             });
             let was_dirty = ui.draft.with(|draft| draft.dirty);
+            let snapshot = ui.draft.with(|draft| draft.snapshot());
+            let mut snapshot = Some(snapshot);
             let changed = std::cell::Cell::new(false);
             ui.draft.update(|draft| {
                 if draft.config.apply_probe_report(&provider, &report) {
+                    if let Some(snapshot) = snapshot.take() {
+                        draft.push_undo(snapshot);
+                    }
                     draft.dirty = true;
                     changed.set(true);
                 }
@@ -762,6 +779,74 @@ pub fn refresh_takeover(ui: &Rc<Ui>) {
     });
 }
 
+/// Undo the newest unsaved draft edit.
+pub fn undo(ui: &Rc<Ui>) {
+    step_history(ui, false);
+}
+
+/// Redo the newest undone draft edit.
+pub fn redo(ui: &Rc<Ui>) {
+    step_history(ui, true);
+}
+
+fn step_history(ui: &Rc<Ui>, redo: bool) {
+    if ui.kit.with(|kit| kit.is_some()) {
+        ui.status
+            .set("表单编辑中：先保存或 Esc 取消，再撤销/重做".into());
+        return;
+    }
+    if ui.chooser.with(|chooser| chooser.is_some())
+        || ui.help_open.get()
+        || ui.detail.with(|detail| detail.is_some())
+    {
+        return;
+    }
+    let outcome = std::cell::Cell::new(None);
+    ui.draft.update(|draft| {
+        outcome.set(if redo {
+            draft.redo_step()
+        } else {
+            draft.undo_step()
+        });
+    });
+    let Some(remaining) = outcome.get() else {
+        ui.status.set(if redo {
+            "没有可重做的修改".into()
+        } else {
+            "没有可撤销的修改".into()
+        });
+        return;
+    };
+    // An undo can shrink a list; keep the page cursor inside it.
+    let page = ui.page.get();
+    let count = row_count(ui, page);
+    let selected = ui.selected_index(page);
+    if selected >= count && selected > 0 {
+        ui.select(page, count.saturating_sub(1));
+    }
+    let action = if redo {
+        "已重做修改"
+    } else {
+        "已撤销修改"
+    };
+    let more = if remaining > 0 {
+        if redo {
+            format!(" · 还可重做 {remaining} 步")
+        } else {
+            format!(" · 还可撤销 {remaining} 步")
+        }
+    } else {
+        String::new()
+    };
+    if ui.draft.with(|draft| draft.dirty) {
+        let save_key = crate::keys::save_label(&ui.gateway.config.load().keys);
+        ui.status
+            .set(format!("{action}{more} · 按 {save_key} 保存"));
+    } else {
+        ui.status.set(format!("{action}{more}"));
+    }
+}
+
 /// Validate the draft and save it through the gateway.
 pub fn save(ui: &Rc<Ui>) {
     let config = ui.draft.with(|draft| draft.config.clone());
@@ -773,7 +858,11 @@ pub fn save(ui: &Rc<Ui>) {
     }
     match ui.gateway.save(&config) {
         Ok(()) => {
-            ui.draft.update(|draft| draft.dirty = false);
+            ui.draft.update(|draft| {
+                draft.dirty = false;
+                draft.undo.clear();
+                draft.redo.clear();
+            });
             // A context-window or model change alters what takeover writes
             // (Claude's `[1m]` suffix and every harness's window field);
             // re-apply every profile that is currently taken over.

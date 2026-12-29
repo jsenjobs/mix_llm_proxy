@@ -254,10 +254,7 @@ fn draw_measured_until(
         if done(&rows) {
             return rows;
         }
-        assert!(
-            rx.recv_deadline(deadline).is_ok(),
-            "timed out: {rows:#?}"
-        );
+        assert!(rx.recv_deadline(deadline).is_ok(), "timed out: {rows:#?}");
     }
 }
 
@@ -395,7 +392,7 @@ fn press(view: &mut AppView, key: &str) {
         modifiers.ctrl = true;
         name = rest.to_string();
     }
-    if let Some(rest) = key.strip_prefix("shift+") {
+    if let Some(rest) = name.strip_prefix("shift+") {
         modifiers.shift = true;
         name = rest.to_string();
     }
@@ -665,7 +662,10 @@ fn kitty_capability_without_truecolor_falls_back_to_text_icons() {
     draw_until(&mut view, &mut terminal, "codex");
     let all: String = cells(&terminal).iter().flatten().cloned().collect();
     assert!(all.contains('⬡'), "fallback glyph missing");
-    assert!(!all.contains('\u{10EEEE}'), "placeholder drawn without TrueColor");
+    assert!(
+        !all.contains('\u{10EEEE}'),
+        "placeholder drawn without TrueColor"
+    );
 }
 
 #[test]
@@ -696,7 +696,10 @@ fn overview_shows_24h_token_duration_and_qps_stats() {
     drop(store);
     let (mut view, _rx, mut terminal) = surface(dir.path());
     let contents = squeeze(&draw_until(&mut view, &mut terminal, "2.0M"));
-    assert!(contents.contains("24hToken"), "{contents}");
+    assert!(contents.contains("Token用量"), "{contents}");
+    assert!(contents.contains("24h"), "{contents}");
+    assert!(contents.contains("7天"), "{contents}");
+    assert!(contents.contains("30天"), "{contents}");
     assert!(contents.contains("2.0M"), "{contents}");
     assert!(contents.contains("600ms"), "{contents}");
     assert!(contents.contains("QPS"), "{contents}");
@@ -747,6 +750,42 @@ fn mapped_models_page_shows_chain_order() {
     let first = contents.find("opendesign").unwrap();
     let second = contents.find("commandcode").unwrap();
     assert!(first < second, "chain order wrong: {contents}");
+}
+
+#[test]
+fn unsaved_draft_edits_can_be_undone_and_redone() {
+    let _serial = lock();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut view, _rx, mut terminal) = surface(dir.path());
+    draw_until(&mut view, &mut terminal, "概览");
+    press(&mut view, "3");
+    draw_until(&mut view, &mut terminal, "映射模型");
+    press(&mut view, "right"); // page list
+    press(&mut view, "right"); // detail chain
+    draw_until(&mut view, &mut terminal, "焦点：详情");
+
+    // Move the first target down one slot; the draft becomes dirty.
+    press(&mut view, "shift+down");
+    let reordered = squeeze(&draw_until(&mut view, &mut terminal, "有未保存修改"));
+    let first = reordered.find("opendesign").unwrap();
+    let second = reordered.find("commandcode").unwrap();
+    assert!(second < first, "chain was not reordered: {reordered}");
+
+    // Ctrl+Z restores the previous chain order and clears the dirty state.
+    press(&mut view, "ctrl+z");
+    let restored = squeeze(&draw_until(&mut view, &mut terminal, "已撤销修改"));
+    assert!(!restored.contains("未保存"), "{restored}");
+    let first = restored.find("opendesign").unwrap();
+    let second = restored.find("commandcode").unwrap();
+    assert!(first < second, "chain order was not restored: {restored}");
+
+    // Ctrl+Shift+Z reapplies the undone reorder.
+    press(&mut view, "ctrl+shift+z");
+    let redone = squeeze(&draw_until(&mut view, &mut terminal, "已重做修改"));
+    assert!(redone.contains("未保存"), "{redone}");
+    let first = redone.find("opendesign").unwrap();
+    let second = redone.find("commandcode").unwrap();
+    assert!(second < first, "redo did not reapply the reorder: {redone}");
 }
 
 #[test]

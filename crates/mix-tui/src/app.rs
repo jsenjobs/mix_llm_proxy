@@ -50,7 +50,7 @@ pub enum Pane {
 impl Page {
     pub fn subtitle(self) -> &'static str {
         match self {
-            Page::Overview => "网关状态 · 今日统计 · Harness 接管",
+            Page::Overview => "网关状态 · 24h 请求 · Token 用量 · Harness 接管",
             Page::Providers => "上游供应商与探测结果",
             Page::Models => "对外模型 → 供应商模型故障转移链",
             Page::Agents => "把配置写入 Codex / Claude Code / opencode / dsh",
@@ -129,6 +129,14 @@ pub struct Ui {
     pub logos: bool,
 }
 
+/// One undo/redo checkpoint of the unsaved configuration draft.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DraftSnapshot {
+    pub config: mix_core::config::Config,
+    pub chain_cursor: std::collections::BTreeMap<String, usize>,
+    pub dirty: bool,
+}
+
 /// A shareable handle to the UI signals for the pages module.
 #[derive(Clone, Default, PartialEq)]
 pub struct ConfigDraft {
@@ -136,6 +144,63 @@ pub struct ConfigDraft {
     pub dirty: bool,
     /// Cursor of the mapped-model target editor.
     pub chain_cursor: std::collections::BTreeMap<String, usize>,
+    /// Checkpoints of edits not yet saved; the last entry is undone first.
+    pub undo: Vec<DraftSnapshot>,
+    /// Undone checkpoints available for redo, newest last.
+    pub redo: Vec<DraftSnapshot>,
+}
+
+impl ConfigDraft {
+    /// The maximum number of unsaved edits kept for undo.
+    const HISTORY_LIMIT: usize = 50;
+
+    pub fn snapshot(&self) -> DraftSnapshot {
+        DraftSnapshot {
+            config: self.config.clone(),
+            chain_cursor: self.chain_cursor.clone(),
+            dirty: self.dirty,
+        }
+    }
+
+    /// Record the current state before a mutation and drop stale redo states.
+    pub fn checkpoint(&mut self) {
+        let snapshot = self.snapshot();
+        self.push_undo(snapshot);
+    }
+
+    /// Record a snapshot that was captured before a mutation was applied.
+    pub fn push_undo(&mut self, snapshot: DraftSnapshot) {
+        self.undo.push(snapshot);
+        if self.undo.len() > Self::HISTORY_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    /// Restore the previous checkpoint, returning how many undo steps remain.
+    pub fn undo_step(&mut self) -> Option<usize> {
+        let previous = self.undo.pop()?;
+        let current = self.snapshot();
+        self.redo.push(current);
+        self.config = previous.config;
+        self.chain_cursor = previous.chain_cursor;
+        self.dirty = previous.dirty;
+        Some(self.undo.len())
+    }
+
+    /// Reapply the newest undone checkpoint, returning how many redo steps remain.
+    pub fn redo_step(&mut self) -> Option<usize> {
+        let next = self.redo.pop()?;
+        let current = self.snapshot();
+        self.undo.push(current);
+        if self.undo.len() > Self::HISTORY_LIMIT {
+            self.undo.remove(0);
+        }
+        self.config = next.config;
+        self.chain_cursor = next.chain_cursor;
+        self.dirty = next.dirty;
+        Some(self.redo.len())
+    }
 }
 
 static INSTALLED: std::sync::Mutex<Option<Arc<Gateway>>> = std::sync::Mutex::new(None);
@@ -189,6 +254,8 @@ pub fn state() -> std::rc::Rc<Ui> {
                 config,
                 dirty: false,
                 chain_cursor: Default::default(),
+                undo: Vec::new(),
+                redo: Vec::new(),
             };
             std::rc::Rc::new(Ui {
                 page: signal(Page::Overview),
@@ -759,6 +826,11 @@ fn help_overlay(open: Signal<bool>, gateway: Arc<Gateway>) -> impl IntoElement {
                                     .text_size(px(10.0))
                                     .text_color(nsh_base::theme().muted_foreground),
                             )
+                            .child(
+                                text("Ctrl+Z 撤销未保存的修改 · Ctrl+Shift+Z 重做（表单内先保存或取消）")
+                                    .text_size(px(10.0))
+                                    .text_color(nsh_base::theme().muted_foreground),
+                            )
                             .child(rows),
                     ),
             )
@@ -1183,6 +1255,17 @@ fn install_keys() {
         },
     );
     let app = ui.clone();
+    bind("undo", std::rc::Rc::new(move || crate::pages::undo(&app)));
+    let app = ui.clone();
+    bind("redo", std::rc::Rc::new(move || crate::pages::redo(&app)));
+    // Ctrl+Z / Ctrl+Shift+Z work in both presets with the same fallback
+    // semantics as Ctrl+S: registered last so they also fire while the
+    // preset points undo/redo at other keys.
+    let app = ui.clone();
+    on_key("ctrl+z", move |_| crate::pages::undo(&app));
+    let app = ui.clone();
+    on_key("ctrl+shift+z", move |_| crate::pages::redo(&app));
+    let app = ui.clone();
     bind(
         "quit",
         std::rc::Rc::new(move || {
@@ -1281,7 +1364,13 @@ fn install_keys() {
                     if !drained.draft.with(|draft| draft.dirty) {
                         let mut config = (*drained.gateway.config.load_full()).clone();
                         config.ensure_harness_defaults();
-                        drained.draft.update(|draft| draft.config = config);
+                        drained.draft.update(|draft| {
+                            if draft.config != config {
+                                draft.config = config;
+                                draft.undo.clear();
+                                draft.redo.clear();
+                            }
+                        });
                     }
                 }
                 crate::state::ServerEvent::Error(error) => {
@@ -1298,9 +1387,14 @@ fn install_keys() {
                         cache.0.insert(provider.clone(), report.clone());
                     });
                     let was_dirty = drained.draft.with(|draft| draft.dirty);
+                    let snapshot = drained.draft.with(|draft| draft.snapshot());
+                    let mut snapshot = Some(snapshot);
                     let changed = std::cell::Cell::new(false);
                     drained.draft.update(|draft| {
                         if draft.config.apply_probe_report(&provider, &report) {
+                            if let Some(snapshot) = snapshot.take() {
+                                draft.push_undo(snapshot);
+                            }
                             draft.dirty = true;
                             changed.set(true);
                         }
