@@ -85,8 +85,12 @@ mod tests {
     use mix_core::takeover::AgentKind;
 
     fn png_size(uri: &str) -> (u32, u32) {
-        let b64 = uri.strip_prefix("data:image/png;base64,").expect("data uri");
-        let bytes = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        let b64 = uri
+            .strip_prefix("data:image/png;base64,")
+            .expect("data uri");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
         let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
@@ -113,7 +117,10 @@ mod tests {
             .map(|k| k.key())
             .collect();
         mono_keys.sort_unstable();
-        assert_eq!(mono_keys, ["codebuddy", "codex", "copilot", "grokbuild", "qoder"]);
+        assert_eq!(
+            mono_keys,
+            ["codebuddy", "codex", "copilot", "grokbuild", "qoder"]
+        );
         let kimi = AgentKind::from_key("kimi").unwrap();
         assert_ne!(logo_uri(kimi, false), logo_uri(kimi, true));
         let claude = AgentKind::from_key("claude").unwrap();

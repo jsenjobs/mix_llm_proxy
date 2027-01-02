@@ -254,13 +254,14 @@ fn chain_view(ui: Rc<Ui>) -> impl IntoElement {
             target.provider.clone(),
             target.model.clone(),
         );
-        let circuit_health = health_map
-            .get(&circuit_key)
-            .copied()
-            .unwrap_or(mix_core::circuit::TargetHealth {
-                state: mix_core::circuit::CircuitView::Unknown,
-                cooldown_left: None,
-            });
+        let circuit_health =
+            health_map
+                .get(&circuit_key)
+                .copied()
+                .unwrap_or(mix_core::circuit::TargetHealth {
+                    state: mix_core::circuit::CircuitView::Unknown,
+                    cooldown_left: None,
+                });
         list = list.child(
             list_row(
                 row_selection,

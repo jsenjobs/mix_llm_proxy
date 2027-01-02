@@ -48,6 +48,80 @@ fn selected_chain_len(ui: &Rc<Ui>) -> (String, usize) {
     })
 }
 
+/// Move the keyboard hour cursor of the overview completed-hours chart.
+/// `delta = 1` selects a newer hour (toward now), `-1` an older one.
+fn move_overview_hour(ui: &Rc<Ui>, delta: isize) {
+    let current = ui.overview_pinned_hour.get_untracked();
+    let current_hour = mix_core::logstore::now_ms().div_euclid(mix_core::logstore::HOUR_MS)
+        * mix_core::logstore::HOUR_MS;
+    let visible = ui.overview_visible_hours() as i64;
+    let first = current_hour - visible * mix_core::logstore::HOUR_MS;
+    let last = current_hour - mix_core::logstore::HOUR_MS;
+    let next = match current {
+        Some(start) => (start + delta as i64 * mix_core::logstore::HOUR_MS).clamp(first, last),
+        None => last,
+    };
+    ui.overview_pinned_hour.set(Some(next));
+    announce_overview_hour(ui, next);
+}
+
+fn announce_overview_hour(ui: &Rc<Ui>, start: i64) {
+    let end = start + mix_core::logstore::HOUR_MS;
+    ui.status.set(format!(
+        "已选 {}–{}",
+        crate::format::hour_minute(start),
+        crate::format::hour_minute(end)
+    ));
+}
+
+/// Scroll both of the overview's bottom panels a page at a time from the
+/// keyboard. Wheel scrolling remains independent per panel.
+pub fn scroll_overview(ui: &Rc<Ui>, direction: isize) {
+    if ui.page.get() != Page::Overview
+        || ui.sidebar_focused()
+        || ui.help_open.get()
+        || ui.kit.with(|kit| kit.is_some())
+        || ui.detail.with(|detail| detail.is_some())
+    {
+        return;
+    }
+    let visible = ui.overview_bottom_rows.get_untracked().max(1);
+    let step = visible.saturating_sub(1).max(1) as isize * direction;
+    let harness_total = mix_core::takeover::AgentKind::all().count();
+    let errors_total = ui
+        .gateway
+        .logs
+        .recent(
+            200,
+            &mix_core::logstore::LogFilter {
+                min_status: Some(400),
+                ..Default::default()
+            },
+        )
+        .map(|rows| rows.len())
+        .unwrap_or(0);
+    let advance = |current: usize, total: usize| -> usize {
+        let max = total.saturating_sub(visible);
+        (current as isize + step).clamp(0, max as isize) as usize
+    };
+    ui.overview_harness_scroll.set(advance(
+        ui.overview_harness_scroll.get_untracked(),
+        harness_total,
+    ));
+    ui.overview_errors_scroll.set(advance(
+        ui.overview_errors_scroll.get_untracked(),
+        errors_total,
+    ));
+    ui.status.set(
+        if direction < 0 {
+            "概览底部向上滚动"
+        } else {
+            "概览底部向下滚动"
+        }
+        .into(),
+    );
+}
+
 /// Move the list cursor on the current page (or the chain cursor when the
 /// detail panel owns the keyboard) by `delta` rows.
 pub fn move_selection(ui: &Rc<Ui>, delta: isize) {
@@ -56,6 +130,10 @@ pub fn move_selection(ui: &Rc<Ui>, delta: isize) {
         return;
     }
     let page = ui.page.get();
+    if page == Page::Overview {
+        move_overview_hour(ui, delta);
+        return;
+    }
     if page == Page::Models && ui.detail_focused() {
         let (name, len) = selected_chain_len(ui);
         if len == 0 {
@@ -281,6 +359,19 @@ pub fn jump_selection(ui: &Rc<Ui>, last: bool) {
         return;
     }
     let page = ui.page.get();
+    if page == Page::Overview {
+        let current_hour = mix_core::logstore::now_ms().div_euclid(mix_core::logstore::HOUR_MS)
+            * mix_core::logstore::HOUR_MS;
+        let visible = ui.overview_visible_hours() as i64;
+        let hour = if last {
+            current_hour - mix_core::logstore::HOUR_MS
+        } else {
+            current_hour - visible * mix_core::logstore::HOUR_MS
+        };
+        ui.overview_pinned_hour.set(Some(hour));
+        announce_overview_hour(ui, hour);
+        return;
+    }
     if page == Page::Models && ui.detail_focused() {
         let (name, len) = selected_chain_len(ui);
         if len == 0 {
@@ -654,8 +745,22 @@ pub fn probe_selected(ui: &Rc<Ui>) {
     crate::state::spawn_probe(name.clone(), config, ui.gateway.home.clone(), tx);
     ui.status.set(format!("正在探测 {name}"));
     let ui = ui.clone();
-    set_interval(std::time::Duration::from_millis(100), move || {
-        if let Ok(crate::state::ServerEvent::ProbeDone { provider, report }) = rx.try_recv() {
+    // One finite task per probe: an interval that is never cancelled (one
+    // per manual probe) piles up timers for the lifetime of the app.
+    spawn(async move {
+        for _ in 0..1_200 {
+            timer(std::time::Duration::from_millis(100)).await;
+            let event = match rx.try_recv() {
+                Ok(event) => event,
+                Err(crossbeam_channel::TryRecvError::Empty) => continue,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    ui.status.set(format!("探测 {name} 已中止"));
+                    return;
+                }
+            };
+            let crate::state::ServerEvent::ProbeDone { provider, report } = event else {
+                return;
+            };
             ui.probe_cache.update(|cache| {
                 cache.0.insert(provider.clone(), report.clone());
             });
@@ -696,7 +801,9 @@ pub fn probe_selected(ui: &Rc<Ui>) {
                     ""
                 }
             ));
+            return;
         }
+        ui.status.set(format!("探测 {name} 超时"));
     });
 }
 
@@ -735,7 +842,19 @@ pub fn edit_selected(ui: &Rc<Ui>) {
         Page::Logs => {
             open_log_detail(ui);
         }
-        _ => {}
+        Page::Overview => {
+            let current_hour = mix_core::logstore::now_ms().div_euclid(mix_core::logstore::HOUR_MS)
+                * mix_core::logstore::HOUR_MS;
+            let next = match ui.overview_pinned_hour.get_untracked() {
+                Some(_) => None,
+                None => Some(current_hour - mix_core::logstore::HOUR_MS),
+            };
+            ui.overview_pinned_hour.set(next);
+            match next {
+                Some(hour) => announce_overview_hour(ui, hour),
+                None => ui.status.set("已取消固定小时".into()),
+            }
+        }
     }
 }
 

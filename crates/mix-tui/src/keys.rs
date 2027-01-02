@@ -30,6 +30,8 @@ pub const ACTIONS: &[&str] = &[
     "logs.pause",
     "logs.follow",
     "logs.errors",
+    "overview.scroll_up",
+    "overview.scroll_down",
     "help",
     "quit",
 ];
@@ -56,6 +58,8 @@ pub fn traditional() -> BTreeMap<&'static str, Vec<&'static str>> {
         ("logs.pause", vec!["p"]),
         ("logs.follow", vec!["f"]),
         ("logs.errors", vec!["shift+1"]),
+        ("overview.scroll_up", vec!["pageup"]),
+        ("overview.scroll_down", vec!["pagedown"]),
         ("help", vec!["shift+/"]),
         ("quit", vec!["q"]),
     ])
@@ -83,6 +87,8 @@ pub fn vim() -> BTreeMap<&'static str, Vec<&'static str>> {
         ("logs.pause", vec!["p"]),
         ("logs.follow", vec!["f"]),
         ("logs.errors", vec!["shift+1"]),
+        ("overview.scroll_up", vec!["pageup"]),
+        ("overview.scroll_down", vec!["pagedown"]),
         ("help", vec!["shift+/"]),
         ("quit", vec!["q"]),
     ])
@@ -110,6 +116,8 @@ pub fn action_label(action: &str) -> &'static str {
         "logs.pause" => "暂停/继续日志",
         "logs.follow" => "日志恢复实时",
         "logs.errors" => "只看错误日志",
+        "overview.scroll_up" => "向上滚动概览底部",
+        "overview.scroll_down" => "向下滚动概览底部",
         "help" => "显示/隐藏本帮助",
         "quit" => "退出",
         _ => "",
@@ -167,6 +175,8 @@ pub fn key_label(key: &str) -> String {
         "shift+right" => "Shift+→".into(),
         "shift+/" => "?".into(),
         "shift+1" => "!".into(),
+        "pageup" => "PgUp".into(),
+        "pagedown" => "PgDn".into(),
         _ => {
             if let Some(rest) = key.strip_prefix("shift+")
                 && rest.chars().count() == 1
@@ -204,18 +214,14 @@ pub fn save_label(config: &KeysConfig) -> String {
 }
 
 /// Pair the down/up keys of a vertical action so hints show both directions.
-fn pair_keys(
-    table: &BTreeMap<String, Vec<String>>,
-    primary: &str,
-    secondary: &str,
-) -> Vec<String> {
+fn pair_keys(table: &BTreeMap<String, Vec<String>>, primary: &str, secondary: &str) -> Vec<String> {
     let first = table.get(primary).cloned().unwrap_or_default();
     let second = table.get(secondary).cloned().unwrap_or_default();
     let one_letter = |keys: &[String]| {
         !keys.is_empty()
-            && keys.iter().all(|key| {
-                key.chars().count() == 1 && key.chars().all(|c| c.is_ascii_alphabetic())
-            })
+            && keys
+                .iter()
+                .all(|key| key.chars().count() == 1 && key.chars().all(|c| c.is_ascii_alphabetic()))
     };
     let shifted_letter = |keys: &[String]| {
         !keys.is_empty()
@@ -237,6 +243,7 @@ fn action_keys_in(table: &BTreeMap<String, Vec<String>>, action: &str) -> String
     let keys = match action {
         "list.down" => pair_keys(table, "list.down", "list.up"),
         "item.move_down" => pair_keys(table, "item.move_down", "item.move_up"),
+        "overview.scroll_down" => pair_keys(table, "overview.scroll_down", "overview.scroll_up"),
         _ => table.get(action).cloned().unwrap_or_default(),
     };
     if keys.is_empty() {
@@ -318,7 +325,12 @@ pub fn hint(config: &KeysConfig, page: crate::app::Page, pane: crate::app::Pane)
                 ("focus.back", "返回菜单"),
                 ("save", "保存"),
             ],
-            Page::Overview => &[("focus.back", "返回菜单")],
+            Page::Overview => &[
+                ("list.down", "选小时"),
+                ("focus.enter", "固定/取消"),
+                ("overview.scroll_down", "滚动底部"),
+                ("focus.back", "返回菜单"),
+            ],
         },
         Pane::Detail => match page {
             Page::Providers => &[
@@ -465,6 +477,15 @@ mod tests {
             ),
             "→/enter 进入 · ←/esc 返回"
         );
+
+        let overview_list = hint(&vim, Page::Overview, Pane::List);
+        assert!(overview_list.contains("j/k 选小时"), "{overview_list}");
+        assert!(
+            overview_list.contains("PgUp/PgDn 滚动底部"),
+            "{overview_list}"
+        );
+        assert_eq!(key_label("pageup"), "PgUp");
+        assert_eq!(key_label("pagedown"), "PgDn");
 
         let providers_detail = hint(&vim, Page::Providers, Pane::Detail);
         assert!(

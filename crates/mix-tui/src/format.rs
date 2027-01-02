@@ -18,6 +18,13 @@ pub fn datetime(ms: i64) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
+/// Local hour:minute label, e.g. `14:30`.
+pub fn hour_minute(ms: i64) -> String {
+    DateTime::from_timestamp_millis(ms)
+        .map(|time| time.with_timezone(&Local).format("%H:%M").to_string())
+        .unwrap_or_else(|| "--:--".into())
+}
+
 pub fn duration(ms: i64) -> String {
     if ms < 0 {
         return "—".into();
@@ -35,6 +42,40 @@ pub fn optional_duration(ms: Option<i64>) -> String {
     ms.map(duration).unwrap_or_else(|| "—".into())
 }
 
+/// Human-readable elapsed uptime with units adapted to its magnitude:
+/// seconds below a minute, minutes/seconds below an hour, hours/minutes
+/// below a day, then days, months and years with the remaining smaller
+/// units (months use 30 days, years 365 days).
+pub fn uptime(seconds: u64) -> String {
+    const MINUTE: u64 = 60;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+    const MONTH: u64 = 30 * DAY;
+    const YEAR: u64 = 365 * DAY;
+    if seconds < MINUTE {
+        return format!("{seconds}秒");
+    }
+    let mut remaining = seconds;
+    let mut parts = Vec::new();
+    for (unit_seconds, suffix) in [
+        (YEAR, "年"),
+        (MONTH, "个月"),
+        (DAY, "天"),
+        (HOUR, "小时"),
+        (MINUTE, "分钟"),
+    ] {
+        let value = remaining / unit_seconds;
+        remaining %= unit_seconds;
+        if value > 0 {
+            parts.push(format!("{value}{suffix}"));
+        }
+    }
+    if seconds < HOUR && remaining > 0 {
+        parts.push(format!("{remaining}秒"));
+    }
+    parts.concat()
+}
+
 pub fn tokens(value: i64) -> String {
     let absolute = value.unsigned_abs();
     if absolute >= 1_000_000_000 {
@@ -46,6 +87,19 @@ pub fn tokens(value: i64) -> String {
     } else {
         value.to_string()
     }
+}
+
+/// Like [`tokens`] but without a trailing `.0` so narrow panels fit.
+pub fn tokens_compact(value: i64) -> String {
+    let formatted = tokens(value);
+    for suffix in ["k", "M", "B"] {
+        if let Some(number) = formatted.strip_suffix(suffix) {
+            if let Some(whole) = number.strip_suffix(".0") {
+                return format!("{whole}{suffix}");
+            }
+        }
+    }
+    formatted
 }
 
 pub fn optional_tokens(value: Option<i64>) -> String {
@@ -77,9 +131,34 @@ mod tests {
         assert_eq!(tokens(9_876), "9.9k");
         assert_eq!(tokens(12_300_000), "12.3M");
         assert_eq!(tokens(2_500_000_000), "2.5B");
+        assert_eq!(tokens_compact(9_000), "9k");
+        assert_eq!(tokens_compact(12_300), "12.3k");
+        assert_eq!(tokens_compact(500), "500");
         assert_eq!(rate(Some(42.25)), "42.2tps");
         assert_eq!(rate(None), "—");
         assert_eq!(qps(Some(0.0167)), "0.02");
         assert_eq!(qps(None), "—");
+    }
+
+    #[test]
+    fn uptime_adapts_units_to_elapsed_time() {
+        assert_eq!(uptime(0), "0秒");
+        assert_eq!(uptime(45), "45秒");
+        assert_eq!(uptime(60), "1分钟");
+        assert_eq!(uptime(65), "1分钟5秒");
+        assert_eq!(uptime(3_600), "1小时");
+        assert_eq!(uptime(3_600 + 2 * 60), "1小时2分钟");
+        assert_eq!(
+            uptime(2 * 86_400 + 3 * 3_600 + 4 * 60 + 59),
+            "2天3小时4分钟"
+        );
+        assert_eq!(
+            uptime(30 * 86_400 + 2 * 86_400 + 3 * 3_600 + 4 * 60),
+            "1个月2天3小时4分钟"
+        );
+        assert_eq!(
+            uptime(365 * 86_400 + 2 * 30 * 86_400 + 3 * 86_400),
+            "1年2个月3天"
+        );
     }
 }

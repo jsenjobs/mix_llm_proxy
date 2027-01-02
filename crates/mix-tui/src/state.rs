@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use mix_core::config::{Config, SharedConfig};
 use mix_core::logstore::LogStore;
-use mix_core::probe::{ProbeCache, ProbeReport};
+use mix_core::probe::{ProbeCache, ProbeReport, UsageReport};
 use mix_core::script::Scripts;
 
 /// What the gateway thread reports back to the UI.
@@ -20,7 +20,16 @@ pub enum ServerEvent {
         provider: String,
         report: ProbeReport,
     },
+    /// A usage-only refresh; it must not overwrite the provider's capability
+    /// data the way a full `ProbeDone` report does.
+    UsageUpdated {
+        provider: String,
+        usage: Option<UsageReport>,
+    },
 }
+
+/// How often the gateway deletes log rows past `log_retention_days`.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// Owns the running gateway and the shared state the UI reads.
 pub struct Gateway {
@@ -98,14 +107,31 @@ impl Gateway {
                     );
                     state.circuits = thread_circuits;
                     state.scripts = thread_scripts.clone();
+                    let server_logs = state.logs.clone();
                     match mix_server::serve_listener(state, listener).await {
                         Ok(handle) => {
                             let _ = thread_events.send(ServerEvent::Listening(handle.addr));
                             // Settings are applied by the TUI's save action, which
                             // swaps the shared config in-process; the wait here only
-                            // keeps the runtime alive for the listener.
+                            // keeps the runtime alive for the listener. Prune old
+                            // logs periodically too: startup-only pruning lets a
+                            // long-running process grow the database forever.
+                            let mut next_prune = tokio::time::Instant::now() + PRUNE_INTERVAL;
                             while thread_running.load(Ordering::Relaxed) {
                                 tokio::time::sleep(Duration::from_millis(250)).await;
+                                if tokio::time::Instant::now() >= next_prune {
+                                    next_prune = tokio::time::Instant::now() + PRUNE_INTERVAL;
+                                    let retention = thread_shared.load().server.log_retention_days;
+                                    if retention > 0 {
+                                        let cutoff = mix_server::forward::now_ms()
+                                            - (retention as i64) * 24 * 3600 * 1000;
+                                        let logs = server_logs.clone();
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            let _ = logs.prune(cutoff);
+                                        })
+                                        .await;
+                                    }
+                                }
                             }
                             let _ = handle.shutdown.send(());
                             let _ = handle.join.await;
@@ -229,11 +255,7 @@ pub fn spawn_usage_probe(
             runtime.block_on(async {
                 let client = reqwest::Client::new();
                 let usage = mix_core::probe::probe_usage(entry, &client).await;
-                let report = ProbeReport {
-                    usage,
-                    ..ProbeReport::default()
-                };
-                let _ = tx.send(ServerEvent::ProbeDone { provider, report });
+                let _ = tx.send(ServerEvent::UsageUpdated { provider, usage });
             });
         })
         .ok();

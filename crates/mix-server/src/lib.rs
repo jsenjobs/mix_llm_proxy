@@ -36,9 +36,8 @@ impl AppState {
     pub fn new(config: SharedConfig, logs: LogStore) -> Self {
         let snapshot = config.load();
         let failover = snapshot.failover.clone();
-        let connect_timeout = std::time::Duration::from_millis(
-            snapshot.server.connect_timeout_ms.max(1),
-        );
+        let connect_timeout =
+            std::time::Duration::from_millis(snapshot.server.connect_timeout_ms.max(1));
         Self {
             config,
             http: reqwest::Client::builder()

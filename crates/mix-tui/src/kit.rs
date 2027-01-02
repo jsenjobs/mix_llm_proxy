@@ -90,12 +90,14 @@ pub fn modal(
                         view()
                             .flex_col()
                             .gap_1()
-                            .child(heading.child(
-                                text(title)
-                                    .text_size(px(15.0))
-                                    .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
-                                    .text_color(nsh_base::theme().foreground),
-                            ))
+                            .child(
+                                heading.child(
+                                    text(title)
+                                        .text_size(px(15.0))
+                                        .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
+                                        .text_color(nsh_base::theme().foreground),
+                                ),
+                            )
                             .child(
                                 text(subtitle)
                                     .text_size(px(12.0))
@@ -395,7 +397,8 @@ pub fn open_chooser(ui: &std::rc::Rc<crate::app::Ui>, field: usize) {
             selected,
         } => {
             if options.is_empty() {
-                ui.status.set("还没有可选的映射模型：先在映射模型页新增".into());
+                ui.status
+                    .set("还没有可选的映射模型：先在映射模型页新增".into());
                 return;
             }
             let pending_value = selected.get();
@@ -657,9 +660,7 @@ pub fn chooser_modal(chooser: ChooserState) -> impl IntoElement {
             let is_highlight = position == current;
             let selected = match &value_for_list {
                 ChooserValue::Single(target) => original == target.get(),
-                ChooserValue::Multi { pending, .. } => {
-                    pending.get().contains(&options[original])
-                }
+                ChooserValue::Multi { pending, .. } => pending.get().contains(&options[original]),
             };
             let label = options[original].clone();
             let pick_ui = list_ui.clone();
@@ -670,33 +671,32 @@ pub fn chooser_modal(chooser: ChooserState) -> impl IntoElement {
             } else {
                 " "
             };
-            let mut row = view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .h(px(21.0))
-                .px_2()
-                .rounded(px(4.0))
-                .bg(if is_highlight {
-                    nsh_base::theme().accent
-                } else {
-                    nsh_base::theme().background
-                })
-                .on_mouse_up(move |event: &MouseEvent| {
-                    if event.button == Some(MouseButton::Left) {
-                        choose_option(&pick_ui, original);
-                    }
-                })
-                .focusable(false)
-                .child(
-                    text(marker)
-                        .text_size(px(11.0))
-                        .text_color(if is_highlight || selected {
+            let mut row =
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .h(px(21.0))
+                    .px_2()
+                    .rounded(px(4.0))
+                    .bg(if is_highlight {
+                        nsh_base::theme().accent
+                    } else {
+                        nsh_base::theme().background
+                    })
+                    .on_mouse_up(move |event: &MouseEvent| {
+                        if event.button == Some(MouseButton::Left) {
+                            choose_option(&pick_ui, original);
+                        }
+                    })
+                    .focusable(false)
+                    .child(text(marker).text_size(px(11.0)).text_color(
+                        if is_highlight || selected {
                             nsh_base::theme().primary
                         } else {
                             nsh_base::theme().foreground
-                        }),
-                );
+                        },
+                    ));
             if is_multi {
                 row = row.child(
                     text(if selected { "●" } else { "○" })
@@ -862,14 +862,7 @@ pub fn field(index: usize, field: KitField, focus: Signal<usize>) -> impl IntoEl
             field_row(
                 label.clone(),
                 focused,
-                multi_selector(
-                    options.clone(),
-                    selected,
-                    focused,
-                    reference,
-                    index,
-                    focus,
-                ),
+                multi_selector(options.clone(), selected, focused, reference, index, focus),
             )
             .into_element()
         })

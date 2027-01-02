@@ -53,13 +53,11 @@ pub fn provider_label(health: TargetHealth) -> String {
 /// A single colored dot for a target's circuit state.
 pub fn target_dot(health: TargetHealth) -> View {
     let color = target_tone(health);
-    view()
-        .flex_shrink_0()
-        .child(
-            text("●")
-                .text_size(px(9.0))
-                .text_color(move || crate::components::tone_color(color)),
-        )
+    view().flex_shrink_0().child(
+        text("●")
+            .text_size(px(9.0))
+            .text_color(move || crate::components::tone_color(color)),
+    )
 }
 
 /// Provider-level rollup over all of its mapped-model targets.

@@ -20,7 +20,13 @@ pub fn harness_logo(kind: AgentKind, size_px: f32, color: AdaptiveColor) -> AnyE
     };
     let picture: Image = if kind.key() == "kimi" {
         let dark = harness_icons::logo_uri(kind, true).unwrap_or(light);
-        image(move || if nsh_core::element::dark() { dark } else { light })
+        image(move || {
+            if nsh_core::element::dark() {
+                dark
+            } else {
+                light
+            }
+        })
     } else {
         image(light)
     };

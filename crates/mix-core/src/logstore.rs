@@ -128,6 +128,38 @@ impl RequestRow {
     }
 }
 
+/// One hourly bucket of the overview token chart.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HourlyTokens {
+    /// Start of this one-hour bucket.
+    pub start_ms: i64,
+    /// Prompt tokens not served from cache.
+    pub input_tokens: i64,
+    /// Completion tokens including reasoning.
+    pub output_tokens: i64,
+    /// Cached prompt tokens (read + creation where the protocol reports it).
+    pub cache_tokens: i64,
+}
+
+impl HourlyTokens {
+    /// Total prompt tokens, including cached prompt tokens.
+    pub fn prompt_tokens(&self) -> i64 {
+        self.input_tokens + self.cache_tokens
+    }
+
+    pub fn total_tokens(&self) -> i64 {
+        self.prompt_tokens() + self.output_tokens
+    }
+}
+
+/// Default number of hourly token buckets retained for the overview history.
+pub const TOKEN_HOURS: usize = 24;
+/// Longer history kept in the UI so the completed-hours chart can fill very
+/// wide terminals (30 days of completed clock hours).
+pub const TOKEN_HISTORY_HOURS: usize = 24 * 30;
+/// Milliseconds in one token bucket.
+pub const HOUR_MS: i64 = 3_600_000;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stats {
     pub total: u64,
@@ -437,6 +469,103 @@ impl LogStore {
         })
     }
 
+    /// Token usage for the last 24 completed clock-hour buckets before
+    /// the current hour, oldest first (the current, still-running hour is
+    /// handled separately by [`Self::current_hour_tokens`]). The three
+    /// series partition `total_tokens` with the same protocol semantics as
+    /// [`Self::stats_since`]: cached input is split out of the prompt for
+    /// OpenAI/Gemini, and Gemini thinking tokens are folded into output.
+    pub fn hourly_tokens(&self, now_ms: i64) -> rusqlite::Result<Vec<HourlyTokens>> {
+        self.hourly_tokens_for(now_ms, TOKEN_HOURS)
+    }
+
+    /// Token usage for the last `hours` completed clock hours before the
+    /// current hour, oldest first.
+    pub fn hourly_tokens_for(
+        &self,
+        now_ms: i64,
+        hours: usize,
+    ) -> rusqlite::Result<Vec<HourlyTokens>> {
+        if hours == 0 {
+            return Ok(Vec::new());
+        }
+        let current_hour = now_ms.div_euclid(HOUR_MS) * HOUR_MS;
+        let first_start = current_hour - hours as i64 * HOUR_MS;
+        let connection = self.reader()?;
+        let mut statement = connection.prepare(
+            "SELECT (started_at_ms - ?1) / 3600000 AS bucket_index, \
+             COALESCE(SUM(CASE WHEN protocol = 'messages' \
+                 THEN COALESCE(input_tokens, 0) \
+                 ELSE MAX(COALESCE(input_tokens, 0) - COALESCE(cache_read_tokens, 0), 0) END), 0), \
+             COALESCE(SUM(CASE WHEN protocol = 'gemini' \
+                 THEN COALESCE(output_tokens, 0) + COALESCE(reasoning_tokens, 0) \
+                 ELSE COALESCE(output_tokens, 0) END), 0), \
+             COALESCE(SUM(COALESCE(cache_read_tokens, 0) \
+                 + CASE WHEN protocol = 'messages' \
+                        THEN COALESCE(cache_creation_tokens, 0) ELSE 0 END), 0) \
+             FROM requests WHERE started_at_ms >= ?1 AND started_at_ms < ?2 \
+             GROUP BY bucket_index ORDER BY bucket_index",
+        )?;
+        let mut buckets: Vec<HourlyTokens> = (0..hours)
+            .map(|index| HourlyTokens {
+                start_ms: first_start + index as i64 * HOUR_MS,
+                ..Default::default()
+            })
+            .collect();
+        let rows = statement.query_map([first_start, current_hour], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (index, input, output, cache) = row?;
+            if (0..hours as i64).contains(&index) {
+                let bucket = &mut buckets[index as usize];
+                bucket.input_tokens = input;
+                bucket.output_tokens = output;
+                bucket.cache_tokens = cache;
+            }
+        }
+        Ok(buckets)
+    }
+
+    /// Token usage accumulated so far in the current clock hour.
+    pub fn current_hour_tokens(&self, now_ms: i64) -> rusqlite::Result<HourlyTokens> {
+        let hour_start = now_ms.div_euclid(HOUR_MS) * HOUR_MS;
+        let hour_end = hour_start + HOUR_MS;
+        let connection = self.reader()?;
+        let (input, output, cache) = connection.query_row(
+            "SELECT \
+             COALESCE(SUM(CASE WHEN protocol = 'messages' \
+                 THEN COALESCE(input_tokens, 0) \
+                 ELSE MAX(COALESCE(input_tokens, 0) - COALESCE(cache_read_tokens, 0), 0) END), 0), \
+             COALESCE(SUM(CASE WHEN protocol = 'gemini' \
+                 THEN COALESCE(output_tokens, 0) + COALESCE(reasoning_tokens, 0) \
+                 ELSE COALESCE(output_tokens, 0) END), 0), \
+             COALESCE(SUM(COALESCE(cache_read_tokens, 0) \
+                 + CASE WHEN protocol = 'messages' \
+                        THEN COALESCE(cache_creation_tokens, 0) ELSE 0 END), 0) \
+             FROM requests WHERE started_at_ms >= ?1 AND started_at_ms < ?2",
+            [hour_start, hour_end],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )?;
+        Ok(HourlyTokens {
+            start_ms: hour_start,
+            input_tokens: input,
+            output_tokens: output,
+            cache_tokens: cache,
+        })
+    }
+
     pub fn prune(&self, before_ms: i64) -> rusqlite::Result<usize> {
         self.writer.flush();
         let connection = Connection::open(&self.path)?;
@@ -566,6 +695,11 @@ fn init_schema(connection: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_requests_started ON requests(started_at_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_requests_model ON requests(external_model);
         CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status_code);
+        -- The errors panel asks for the newest 400+ rows. Without this partial
+        -- index SQLite walks idx_requests_started over the whole table looking
+        -- for errors, so the query gets slower as the log grows.
+        CREATE INDEX IF NOT EXISTS idx_requests_errors_started
+            ON requests(started_at_ms DESC) WHERE status_code >= 400;
         CREATE TABLE IF NOT EXISTS attempts (
             request_id TEXT NOT NULL,
             attempt INTEGER NOT NULL,
@@ -938,6 +1072,93 @@ mod tests {
             stats.total_tokens,
             (100 + 20 + 400 + 30) + (500 + 25) + (500 + 25) + (100 + 20 + 7)
         );
+    }
+
+    #[test]
+    fn hourly_tokens_returns_24_completed_clock_hours() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LogStore::open(&dir.path().join("logs.db")).unwrap();
+        let writer = store.writer();
+        let now = 1_000 * HOUR_MS + 30 * 60 * 1000;
+        let current_hour = 1_000 * HOUR_MS;
+        let first_hour = current_hour - TOKEN_HOURS as i64 * HOUR_MS;
+
+        // Current, unfinished hour: only in current_hour_tokens.
+        let mut messages = sample_request("messages", "m1", 200, now - 10 * 60 * 1000);
+        messages.protocol = Protocol::Messages;
+        messages.input_tokens = Some(100);
+        messages.output_tokens = Some(20);
+        messages.cache_read_tokens = Some(40);
+        messages.cache_creation_tokens = Some(5);
+        writer.request(&messages);
+
+        // Previous completed hour (last bucket): Chat cached input is moved
+        // out of input, while reasoning stays part of output.
+        let mut chat = sample_request("chat", "m1", 200, current_hour - HOUR_MS + 5);
+        chat.protocol = Protocol::Chat;
+        chat.input_tokens = Some(50);
+        chat.output_tokens = Some(10);
+        chat.cache_read_tokens = Some(20);
+        chat.reasoning_tokens = Some(5);
+        writer.request(&chat);
+
+        // Oldest completed bucket: Gemini thinking tokens count as output
+        // and cached prompt tokens are separated from input.
+        let mut gemini = sample_request("gemini", "m1", 200, first_hour + 1);
+        gemini.protocol = Protocol::Gemini;
+        gemini.input_tokens = Some(100);
+        gemini.output_tokens = Some(20);
+        gemini.cache_read_tokens = Some(30);
+        gemini.reasoning_tokens = Some(7);
+        writer.request(&gemini);
+
+        // Outside the completed 24 hours: ignored by the hourly buckets.
+        let mut old = sample_request("old", "m1", 200, first_hour - 1);
+        old.protocol = Protocol::Messages;
+        old.input_tokens = Some(9_999);
+        writer.request(&old);
+        writer.flush();
+
+        let buckets = store.hourly_tokens(now).unwrap();
+        assert_eq!(buckets.len(), TOKEN_HOURS);
+        assert_eq!(buckets.first().unwrap().start_ms, first_hour);
+        assert_eq!(buckets.last().unwrap().start_ms, current_hour - HOUR_MS);
+
+        // The overview can request a longer window for wide terminals; the
+        // newest requested clock hours are still the last completed hours.
+        let recent = store.hourly_tokens_for(now, 2).unwrap();
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].start_ms, current_hour - 2 * HOUR_MS);
+        assert_eq!(recent[1].start_ms, current_hour - HOUR_MS);
+        assert_eq!(recent[1].total_tokens(), 60);
+        assert!(store.hourly_tokens_for(now, 0).unwrap().is_empty());
+
+        let previous = buckets.last().unwrap();
+        assert_eq!(previous.input_tokens, 30);
+        assert_eq!(previous.output_tokens, 10);
+        assert_eq!(previous.cache_tokens, 20);
+        assert_eq!(previous.prompt_tokens(), 50);
+        assert_eq!(previous.total_tokens(), 60);
+
+        let oldest = buckets.first().unwrap();
+        assert_eq!(oldest.input_tokens, 70);
+        assert_eq!(oldest.output_tokens, 27);
+        assert_eq!(oldest.cache_tokens, 30);
+        assert_eq!(oldest.prompt_tokens(), 100);
+        assert_eq!(oldest.total_tokens(), 127);
+        assert!(
+            buckets[1..TOKEN_HOURS - 1]
+                .iter()
+                .all(|bucket| bucket.total_tokens() == 0)
+        );
+
+        let live = store.current_hour_tokens(now).unwrap();
+        assert_eq!(live.start_ms, current_hour);
+        assert_eq!(live.input_tokens, 100);
+        assert_eq!(live.output_tokens, 20);
+        assert_eq!(live.cache_tokens, 45);
+        assert_eq!(live.prompt_tokens(), 145);
+        assert_eq!(live.total_tokens(), 165);
     }
 
     #[test]

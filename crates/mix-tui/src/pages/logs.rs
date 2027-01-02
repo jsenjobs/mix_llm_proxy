@@ -12,13 +12,11 @@ pub const MAX_ROWS: usize = 500;
 pub fn logs_page() -> impl IntoElement {
     let ui = state();
     let list_focused = ui.list_focused();
-    let tick = ui.tick;
     let paused = ui.logs_paused;
     let filter = ui.log_filter;
-    let gateway = ui.gateway.clone();
-    let live_gateway = gateway.clone();
+    let live_gateway = ui.gateway.clone();
     let live_rows = ui.log_rows;
-    let stats_gateway = gateway.clone();
+    let log_stats = ui.log_stats;
     view()
         .flex_1()
         .flex_col()
@@ -44,9 +42,7 @@ pub fn logs_page() -> impl IntoElement {
                 .flex_grow(1.0)
                 .min_h(px(0.0))
                 .child(dynamic(move || {
-                    let _ = tick.get();
-                    let since = mix_core::logstore::now_ms() - 24 * 3600 * 1000;
-                    let Ok(stats) = stats_gateway.logs.stats_since(since) else {
+                    let Some(stats) = log_stats.get() else {
                         return view().into_element();
                     };
                     let requests = format!(

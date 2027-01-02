@@ -704,6 +704,290 @@ fn overview_shows_24h_token_duration_and_qps_stats() {
     assert!(contents.contains("600ms"), "{contents}");
     assert!(contents.contains("QPS"), "{contents}");
     assert!(contents.contains("0.02"), "{contents}");
+    assert!(contents.contains("已运行"), "{contents}");
+}
+
+#[test]
+fn overview_shows_24_hour_stacked_token_chart() {
+    let _serial = lock();
+    let dir = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("MIX_LLM_PROXY_HOME", dir.path().join("data")) };
+    let home = mix_core::config::Config::home();
+    std::fs::create_dir_all(&home).unwrap();
+    let store =
+        mix_core::logstore::LogStore::open(&mix_core::config::Config::database_path()).unwrap();
+    let writer = store.writer();
+    let now = mix_core::logstore::now_ms();
+    let hour = mix_core::logstore::HOUR_MS;
+    let current_hour = now.div_euclid(hour) * hour;
+    let record = |id: &str,
+                  started_at_ms: i64,
+                  protocol: mix_core::protocol::Protocol,
+                  input: i64,
+                  output: i64,
+                  cache_read: i64,
+                  cache_creation: i64| {
+        mix_core::logstore::RequestRecord {
+            request_id: id.into(),
+            started_at_ms,
+            protocol,
+            external_model: "chart-model".into(),
+            status_code: 200,
+            attempts: 1,
+            input_tokens: Some(input),
+            output_tokens: Some(output),
+            cache_read_tokens: Some(cache_read),
+            cache_creation_tokens: Some(cache_creation),
+            duration_ms: 100,
+            ..mix_core::logstore::RequestRecord::default()
+        }
+    };
+    writer.request(&record(
+        "chart-1",
+        now,
+        mix_core::protocol::Protocol::Chat,
+        8_000,
+        3_000,
+        1_000,
+        0,
+    ));
+    writer.request(&record(
+        "chart-2",
+        current_hour - hour + 1,
+        mix_core::protocol::Protocol::Messages,
+        4_000,
+        6_000,
+        2_000,
+        1_000,
+    ));
+    writer.request(&record(
+        "chart-3",
+        current_hour - 3 * hour + 1,
+        mix_core::protocol::Protocol::Chat,
+        2_000,
+        1_000,
+        0,
+        0,
+    ));
+    writer.request(&record(
+        "chart-old",
+        current_hour - 400 * hour + 1,
+        mix_core::protocol::Protocol::Chat,
+        90_000,
+        90_000,
+        0,
+        0,
+    ));
+    writer.flush();
+    drop(store);
+
+    let (mut view, _rx, mut terminal) = surface(dir.path());
+    let contents = wait_until(&mut view, &mut terminal, "■9k");
+    assert!(contents.contains("已完结"), "{contents}");
+    assert!(contents.contains("当前小时实时"), "{contents}");
+    assert!(contents.contains("输入"), "{contents}");
+    assert!(contents.contains("缓存"), "{contents}");
+    assert!(contents.contains("输出"), "{contents}");
+    // Visible completed clock hours exclude the current hour: input includes
+    // cache (9k), cache 3k, output 7k. The >visible-history record is excluded.
+    assert!(contents.contains("■9k"), "{contents}");
+    assert!(contents.contains("■3k"), "{contents}");
+    assert!(contents.contains("■7k"), "{contents}");
+    assert!(contents.contains('⣿'), "{contents}");
+    let live = wait_until(&mut view, &mut terminal, "输入8.0k·其中缓存1.0k");
+    assert!(live.contains("输出3.0k"), "{live}");
+
+    // Hover the rightmost completed hour column and read its detail in the
+    // chart footer: 7k input, 3k cache and 6k output.
+    let grid = cells(&terminal);
+    let title_row = grid
+        .iter()
+        .position(|line| {
+            let text: String = line
+                .iter()
+                .flat_map(|cell| cell.chars())
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            text.contains("已完结")
+        })
+        .expect("completed chart title");
+    let completed_start = grid[title_row]
+        .iter()
+        .position(|cell| cell == "已")
+        .expect("completed chart title column");
+    let mut target = None;
+    for (y, line) in grid.iter().enumerate().skip(title_row + 1).take(9) {
+        for (x, cell) in line.iter().enumerate().skip(completed_start) {
+            if cell == "⣿" {
+                target = Some((x as u16, y as u16));
+            }
+        }
+    }
+    let (x, y) = target.expect("chart bar dot cell");
+    let mut hover = nsh_platform_tui::MouseInput::default();
+    hover.kind = nsh_platform_tui::MouseKind::Move;
+    hover.column = x;
+    hover.row = y;
+    view.handle(nsh_platform_tui::Input::Mouse(hover));
+    settle(&mut view, &mut terminal);
+    wait_until(&mut view, &mut terminal, "输入7k缓存3k输出6k");
+
+    // Clicking pins the hour; leaving the chart keeps its detail visible.
+    click(&mut view, &mut terminal, x, y);
+    let mut leave = nsh_platform_tui::MouseInput::default();
+    leave.kind = nsh_platform_tui::MouseKind::Move;
+    leave.column = 4;
+    leave.row = 4;
+    view.handle(nsh_platform_tui::Input::Mouse(leave));
+    let pinned = wait_until(&mut view, &mut terminal, "输入7k缓存3k输出6k");
+    assert!(pinned.contains("–"), "{pinned}");
+}
+
+#[test]
+fn overview_keyboard_selects_hour_and_scrolls_bottom() {
+    let _serial = lock();
+    let dir = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("MIX_LLM_PROXY_HOME", dir.path().join("data")) };
+    let home = mix_core::config::Config::home();
+    std::fs::create_dir_all(&home).unwrap();
+    let store =
+        mix_core::logstore::LogStore::open(&mix_core::config::Config::database_path()).unwrap();
+    let writer = store.writer();
+    let now = mix_core::logstore::now_ms();
+    let hour = mix_core::logstore::HOUR_MS;
+    let current_hour = now.div_euclid(hour) * hour;
+    writer.request(&mix_core::logstore::RequestRecord {
+        request_id: "kb-hour".into(),
+        started_at_ms: current_hour - hour + 1,
+        protocol: mix_core::protocol::Protocol::Chat,
+        external_model: "kb-model".into(),
+        status_code: 200,
+        attempts: 1,
+        input_tokens: Some(2_000),
+        output_tokens: Some(1_000),
+        duration_ms: 10,
+        ..mix_core::logstore::RequestRecord::default()
+    });
+    for index in 0..20 {
+        writer.request(&mix_core::logstore::RequestRecord {
+            request_id: format!("kb-err-{index}"),
+            started_at_ms: now - index * 1_000,
+            protocol: mix_core::protocol::Protocol::Chat,
+            external_model: format!("kb-error-{index}"),
+            status_code: 500,
+            error_message: Some("upstream failed".into()),
+            duration_ms: 10,
+            ..mix_core::logstore::RequestRecord::default()
+        });
+    }
+    writer.flush();
+    drop(store);
+
+    let (mut view, _rx, mut terminal) = surface(dir.path());
+    wait_until(&mut view, &mut terminal, "■2k");
+    wait_until(&mut view, &mut terminal, "kb-error-0");
+    draw_until(&mut view, &mut terminal, "滚动");
+    press(&mut view, "right");
+    wait_until(&mut view, &mut terminal, "焦点：页面列表");
+
+    // Up selects the newest completed hour and shows its detail in the footer.
+    press(&mut view, "up");
+    let selected = wait_until(&mut view, &mut terminal, "输入2k缓存0输出1k");
+    assert!(selected.contains("已选"), "{selected}");
+    // Enter clears the pinned hour.
+    press(&mut view, "enter");
+    wait_until(&mut view, &mut terminal, "已取消固定小时");
+
+    // PageDown scrolls the bottom panels from the keyboard.
+    press(&mut view, "pagedown");
+    let scrolled = wait_until(&mut view, &mut terminal, "kb-error-6");
+    assert!(scrolled.contains("PgUp/PgDn"), "{scrolled}");
+    assert!(!scrolled.contains("kb-error-0"), "{scrolled}");
+
+    // Escape clears the selection state before leaving the page.
+    press(&mut view, "end");
+    wait_until(&mut view, &mut terminal, "输入2k缓存0输出1k");
+    press(&mut view, "escape");
+    wait_until(&mut view, &mut terminal, "已取消固定小时");
+    press(&mut view, "escape");
+    wait_until(&mut view, &mut terminal, "焦点：左侧菜单");
+}
+
+#[test]
+fn overview_bottom_panels_scroll_with_mouse_wheel() {
+    let _serial = lock();
+    let dir = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("MIX_LLM_PROXY_HOME", dir.path().join("data")) };
+    let home = mix_core::config::Config::home();
+    std::fs::create_dir_all(&home).unwrap();
+    let store =
+        mix_core::logstore::LogStore::open(&mix_core::config::Config::database_path()).unwrap();
+    let writer = store.writer();
+    let now = mix_core::logstore::now_ms();
+    for index in 0..10 {
+        writer.request(&mix_core::logstore::RequestRecord {
+            request_id: format!("overview-err-{index}"),
+            started_at_ms: now - index * 1_000,
+            protocol: mix_core::protocol::Protocol::Chat,
+            external_model: format!("error-old-{index}"),
+            status_code: 500,
+            error_message: Some("upstream failed".into()),
+            duration_ms: 10,
+            ..mix_core::logstore::RequestRecord::default()
+        });
+    }
+    writer.flush();
+    drop(store);
+
+    let (mut view, _rx, mut terminal) = surface(dir.path());
+    let contents = squeeze(&draw_until(&mut view, &mut terminal, "Harness接管"));
+    assert!(contents.contains("滚动"), "{contents}");
+    let expected_time = mix_tui::format::clock(now);
+    assert!(
+        contents.contains(&expected_time),
+        "recent error is missing its timestamp {expected_time}: {contents}"
+    );
+
+    // Scroll down the Harness panel (left half of the bottom row).
+    let grid = cells(&terminal);
+    let harness_row = grid
+        .iter()
+        .position(|line| line.concat().contains("codex"))
+        .expect("harness row");
+    for _ in 0..10 {
+        let mut wheel = nsh_platform_tui::MouseInput::default();
+        wheel.kind = nsh_platform_tui::MouseKind::Wheel { x: 0, y: 1 };
+        wheel.column = 30;
+        wheel.row = harness_row as u16 + 1;
+        view.handle(nsh_platform_tui::Input::Mouse(wheel));
+        settle(&mut view, &mut terminal);
+    }
+    let scrolled = squeeze(&draw_until(&mut view, &mut terminal, "agy"));
+    assert!(
+        scrolled.contains("agy"),
+        "harness panel did not scroll: {scrolled}"
+    );
+    assert!(scrolled.contains("滚动"), "{scrolled}");
+
+    // Scroll down the recent errors panel (right half of the bottom row).
+    let grid = cells(&terminal);
+    let errors_row = grid
+        .iter()
+        .position(|line| line.concat().contains("error-old-0"))
+        .expect("error row");
+    for _ in 0..8 {
+        let mut wheel = nsh_platform_tui::MouseInput::default();
+        wheel.kind = nsh_platform_tui::MouseKind::Wheel { x: 0, y: 1 };
+        wheel.column = 75;
+        wheel.row = errors_row as u16 + 1;
+        view.handle(nsh_platform_tui::Input::Mouse(wheel));
+        settle(&mut view, &mut terminal);
+    }
+    let errors = squeeze(&draw_until(&mut view, &mut terminal, "error-old-9"));
+    assert!(
+        errors.contains("error-old-9"),
+        "errors panel did not scroll: {errors}"
+    );
 }
 
 #[test]
@@ -895,7 +1179,7 @@ fn provider_usage_windows_render_one_per_line_with_a_top_aligned_label() {
     press(&mut view, "right"); // page list
     press(&mut view, "down"); // opendesign holds the seeded usage
     press(&mut view, "right"); // detail
-    draw_until(&mut view, &mut terminal, "5小时");
+    wait_until(&mut view, &mut terminal, "本周");
     let rows = rows(&terminal);
     let label = row_with(&rows, "用量");
     let five_hours = row_with(&rows, "5小时");
@@ -1691,7 +1975,7 @@ fn mouse_click_switches_tabs() {
     let row = logs_row.expect("logs nav row");
     click(&mut view, &mut terminal, 4, row);
     settle(&mut view, &mut terminal);
-    let contents = squeeze(&draw_until(&mut view, &mut terminal, "请求日志"));
+    let contents = wait_until(&mut view, &mut terminal, "请求日志");
     assert!(
         contents.contains("实时") || contents.contains("日志已暂停"),
         "{contents}"
@@ -2601,7 +2885,7 @@ fn mouse_click_selects_rows_with_the_same_style_as_keyboard_navigation() {
     up.row = y;
     view.handle(nsh_platform_tui::Input::Mouse(up));
     settle(&mut view, &mut terminal);
-    draw_until(&mut view, &mut terminal, "请求日志");
+    wait_until(&mut view, &mut terminal, "请求日志");
     assert_terminal_native(&terminal);
     let mouse_row = row_style_signature(&terminal, y as usize, 22);
     assert!(
@@ -2613,7 +2897,7 @@ fn mouse_click_selects_rows_with_the_same_style_as_keyboard_navigation() {
     press(&mut view, "up");
     draw_until(&mut view, &mut terminal, "概览");
     press(&mut view, "down");
-    draw_until(&mut view, &mut terminal, "请求日志");
+    wait_until(&mut view, &mut terminal, "请求日志");
     let keyboard_row = row_style_signature(&terminal, y as usize, 22);
     assert_eq!(mouse_row, keyboard_row);
 }

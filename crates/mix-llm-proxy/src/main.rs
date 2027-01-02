@@ -91,6 +91,8 @@ fn serve(port_override: Option<u16>) -> anyhow::Result<()> {
         let state = mix_server::AppState::new(shared, logs);
         state.scripts.store(std::sync::Arc::new(scripts));
         let listen = state.config.load().server.listen.clone();
+        let prune_config = state.config.clone();
+        let prune_logs = state.logs.clone();
         let handle = mix_server::start(state, &listen).await.map_err(|error| {
             if error.kind() == std::io::ErrorKind::AddrInUse {
                 mix_tui::port_in_use(&listen)
@@ -99,7 +101,22 @@ fn serve(port_override: Option<u16>) -> anyhow::Result<()> {
             }
         })?;
         println!("listening on http://{}", handle.addr);
-        tokio::signal::ctrl_c().await?;
+        let mut prune_tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+        prune_tick.tick().await;
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => break,
+                _ = prune_tick.tick() => {
+                    let retention = prune_config.load().server.log_retention_days;
+                    if retention > 0 {
+                        let cutoff = mix_core::logstore::now_ms()
+                            - (retention as i64) * 24 * 3600 * 1000;
+                        let logs = prune_logs.clone();
+                        let _ = tokio::task::spawn_blocking(move || logs.prune(cutoff)).await;
+                    }
+                }
+            }
+        }
         let _ = handle.shutdown.send(());
         let _ = handle.join.await;
         Ok::<_, anyhow::Error>(())

@@ -137,7 +137,10 @@ async fn flaky_upstream(messages_status: axum::http::StatusCode) -> std::net::So
                 "/responses",
                 post(|| async { axum::http::StatusCode::BAD_REQUEST }),
             )
-            .route("/models", get(|| async { axum::Json(serde_json::json!({"data": []})) })),
+            .route(
+                "/models",
+                get(|| async { axum::Json(serde_json::json!({"data": []})) }),
+            ),
     )
     .await
 }

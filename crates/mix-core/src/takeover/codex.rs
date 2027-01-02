@@ -137,9 +137,7 @@ fn managed_document(
         )));
     }
     let catalog = catalog_path.to_string_lossy().to_string();
-    if let Some(existing) = doc
-        .get("model_catalog_json")
-        .and_then(|item| item.as_str())
+    if let Some(existing) = doc.get("model_catalog_json").and_then(|item| item.as_str())
         && existing != catalog
     {
         return Err(TakeoverError::Conflict(format!(

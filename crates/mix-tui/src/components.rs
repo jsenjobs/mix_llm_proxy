@@ -88,12 +88,60 @@ pub fn panel_with_icon(
     right: impl IntoElement,
     body: impl IntoElement,
 ) -> View {
-    panel_inner(Some(icon.into_element()), title.into(), focused, right, body)
+    panel_inner(
+        Some(icon.into_element()),
+        title.into(),
+        focused,
+        right,
+        body,
+    )
+}
+
+/// Like [`panel`], with a reactive title that updates with its signals.
+pub fn panel_live_title(
+    title: impl Fn() -> String + 'static,
+    focused: bool,
+    right: impl IntoElement,
+    body: impl IntoElement,
+) -> View {
+    let title = text(move || title())
+        .text_size(px(12.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(move || {
+            if focused {
+                nsh_base::theme().foreground
+            } else {
+                nsh_base::theme().muted_foreground
+            }
+        })
+        .into_element();
+    panel_inner_with_title(None, title, focused, right, body)
 }
 
 fn panel_inner(
     icon: Option<AnyElement>,
     title: String,
+    focused: bool,
+    right: impl IntoElement,
+    body: impl IntoElement,
+) -> View {
+    let title = text(title)
+        .text_size(px(12.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(move || {
+            if focused {
+                nsh_base::theme().foreground
+            } else {
+                nsh_base::theme().muted_foreground
+            }
+        })
+        .into_element();
+    panel_inner_with_title(icon, title, focused, right, body)
+}
+
+fn panel_inner_with_title(
+    icon: Option<AnyElement>,
+    title: AnyElement,
     focused: bool,
     right: impl IntoElement,
     body: impl IntoElement,
@@ -129,21 +177,7 @@ fn panel_inner(
     if let Some(icon) = icon {
         header = header.child(icon);
     }
-    let header = header
-        .child(
-            text(title)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || {
-                    if focused {
-                        nsh_base::theme().foreground
-                    } else {
-                        nsh_base::theme().muted_foreground
-                    }
-                }),
-        )
-        .child(view().flex_1())
-        .child(right);
+    let header = header.child(title).child(view().flex_1()).child(right);
     view()
         .flex_col()
         .flex_grow(1.0)
