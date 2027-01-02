@@ -1251,3 +1251,111 @@ async fn truncated_stream_without_terminal_event_is_recorded_as_failure() {
     let attempts = harness.logs.attempts(&row.request_id).unwrap();
     assert_eq!(attempts[0].outcome, "truncated");
 }
+
+/// A keepalive ping must never land inside a half-forwarded SSE event: an
+/// upstream that pauses mid-event (TCP segmentation, long thinking phase)
+/// would otherwise make Claude Code see malformed JSON and abort the reply.
+#[tokio::test]
+async fn keepalive_ping_never_splits_an_event() {
+    let p1 = start(vec![Reply::SsePaced {
+        // delay > idle/2 (400ms) so pings fire while the upstream is silent;
+        // delay < idle (800ms) so the stream itself does not time out.
+        delay: std::time::Duration::from_millis(550),
+        chunks: vec![
+            "event: message_start\ndata: {\"type\":\"message_start\"}\n\n".into(),
+            // The commit chunk: one complete content event followed by the
+            // first half of the next one (the trailing bytes are forwarded
+            // as-is, so the next ping can land inside this event).
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"a\"}}\n\n\
+             event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hel"
+                .into(),
+            "lo\"}}\n\n".into(),
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".into(),
+        ],
+    }])
+    .await;
+    let harness = harness(config_for(&[("p1", &p1.url)], |cfg| {
+        cfg.server.stream_idle_timeout_ms = 800;
+        cfg.server.stream_first_byte_timeout_ms = 5_000;
+    }))
+    .await;
+    let (status, body, _) = harness
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "m", "stream": true, "messages": []}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("event: ping"), "missing keepalive: {body}");
+    // Every block in the delivered stream must be exactly one complete,
+    // parseable SSE event; a ping inside `{"...hel` leaves a stray line or
+    // bad JSON.
+    let mut events = 0;
+    let mut saw_ping = false;
+    let mut text = String::new();
+    for block in body.split("\n\n") {
+        if block.is_empty() {
+            continue;
+        }
+        events += 1;
+        let mut name = None;
+        let mut data: Option<String> = None;
+        for line in block.lines() {
+            if let Some(rest) = line.strip_prefix("event:") {
+                if name.is_some() {
+                    panic!("two events in one block (ping split an event): {block:?}");
+                }
+                name = Some(rest.trim().to_string());
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                if data.is_some() {
+                    panic!("two data lines in one event (ping split an event): {block:?}");
+                }
+                data = Some(rest.trim_start().to_string());
+            } else {
+                panic!("stray line outside an SSE event: {line:?} in {body:?}");
+            }
+        }
+        let data = data.unwrap_or_else(|| panic!("event without data: {block:?}"));
+        let json: Value = serde_json::from_str(&data)
+            .unwrap_or_else(|error| panic!("event data is not JSON ({error}): {data:?}"));
+        if name.as_deref() == Some("ping") {
+            saw_ping = true;
+        }
+        if json.pointer("/delta/type").and_then(Value::as_str) == Some("text_delta") {
+            text.push_str(json.pointer("/delta/text").and_then(Value::as_str).unwrap_or(""));
+        }
+    }
+    assert!(saw_ping, "ping event was not delivered: {body}");
+    assert_eq!(text, "ahello", "{body}");
+    assert!(events >= 5, "expected at least 5 events: {body}");
+    assert!(body.contains("message_stop"), "{body}");
+}
+
+/// After the commit point, bytes of an event that never completes must not
+/// be delivered: the stream ends with a protocol error event instead of a
+/// dangling partial event.
+#[tokio::test]
+async fn incomplete_trailing_event_is_not_forwarded() {
+    let p1 = start(vec![Reply::Sse {
+        chunks: vec![
+            "event: message_start\ndata: {\"type\":\"message_start\"}\n\n".into(),
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n".into(),
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial".into(),
+        ],
+    }])
+    .await;
+    let harness = harness(config_for(&[("p1", &p1.url)], |_| {})).await;
+    let (status, body, _) = harness
+        .post(
+            "/claude/default/v1/messages",
+            json!({"model": "m", "stream": true, "messages": []}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("\"text\":\"hi\""), "{body}");
+    assert!(
+        !body.contains("partial"),
+        "partial event bytes leaked to the client: {body}"
+    );
+    assert!(body.contains("event: error"), "{body}");
+}

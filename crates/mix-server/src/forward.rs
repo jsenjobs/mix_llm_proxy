@@ -1188,11 +1188,10 @@ fn spawn_stream_pump(
         }
         if failure.is_none() && !trailing.is_empty() {
             append_capture(&mut response_capture, &trailing);
-            if tx.send(Ok(trailing.clone())).await.is_err() {
-                failure = Some(("cancelled", "client disconnected".into()));
-            }
             // The commit chunk can contain events after the first content
-            // event (for example `[DONE]`); parse them for usage/termination.
+            // event (for example `[DONE]`), and can end mid-event. Deliver
+            // only complete events; the rest stays buffered until its bytes
+            // arrive, so a keepalive ping never lands inside a half event.
             for event in splitter.push(&trailing) {
                 observe_sse_event(
                     protocol,
@@ -1201,6 +1200,10 @@ fn spawn_stream_pump(
                     &mut terminal_seen,
                     &mut upstream_error,
                 );
+                if tx.send(Ok(render_event(&event))).await.is_err() {
+                    failure = Some(("cancelled", "client disconnected".into()));
+                    break;
+                }
             }
         }
         if failure.is_none()
@@ -1226,6 +1229,11 @@ fn spawn_stream_pump(
                     last_data = Instant::now();
                     next_ping = last_data + ping_interval;
                     append_capture(&mut response_capture, &chunk);
+                    // Forward only complete SSE events. A chunk can end in
+                    // the middle of an event (upstream segmentation, or a
+                    // long thinking pause); forwarding those bytes as-is
+                    // would let a keepalive ping land inside the event and
+                    // corrupt the stream for strict clients.
                     for event in splitter.push(&chunk) {
                         observe_sse_event(
                             protocol,
@@ -1234,9 +1242,12 @@ fn spawn_stream_pump(
                             &mut terminal_seen,
                             &mut upstream_error,
                         );
+                        if tx.send(Ok(render_event(&event))).await.is_err() {
+                            failure = Some(("cancelled", "client disconnected".into()));
+                            break;
+                        }
                     }
-                    if tx.send(Ok(chunk)).await.is_err() {
-                        failure = Some(("cancelled", "client disconnected".into()));
+                    if failure.is_some() {
                         break;
                     }
                     // The upstream error event was already forwarded in this
