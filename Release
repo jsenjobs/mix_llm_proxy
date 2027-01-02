@@ -5,10 +5,10 @@ Codename: stable
 Architectures: amd64 arm64
 Components: main
 Description: APT repository for mix-llm-proxy
-Date: Tue, 29 Dec 2026 03:01:14 +0000
+Date: Sat, 02 Jan 2027 08:56:41 +0000
 MD5Sum:
- 0bc10b5b01f0afcfb0460a5460aa7a58 2196 Packages
- 105766d2ac28607e931b92ca9a7712bd 759 Packages.gz
+ 98078e15277a5fd1360d4e014ff44042 3294 Packages
+ 7e3046e7dfaef8bc76701ca60782b9cf 973 Packages.gz
 SHA256:
- 044b7cdfff23995dcd99273dfd97c37d17d2c737a2ed84cdbb3b8ced52a88a76 2196 Packages
- 7c43225619347380a52b8707f7f988b466bd3793c70686d0974f20cc97df1a43 759 Packages.gz
+ f834d7148aa30593dac1236c04f38186e5a87c9aec6925b9fc2e199abc45b8b8 3294 Packages
+ 33ead6139880f0ac518865fba9c31b2887c7b5dc1017e5adbf95f6c5099a6340 973 Packages.gz
